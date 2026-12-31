@@ -1,0 +1,1382 @@
+--- a/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
++++ b/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
+@@ -228,6 +228,30 @@
+ -- @param id Internal id of the button (not used by LibActionButton-1.0, only for tracking inside the calling addon)
+ -- @param name Name of the button frame to be created (not used by LibActionButton-1.0 aside from naming the frame)
+ -- @param header Header that drives these action buttons (if any)
++-- 12.1.7 secrets: template OnLoad registers LAB buttons with Blizzard's
++-- action dispatchers, and mixin Update can re-register them later (its
++-- no-action branch also clears eventsRegistered). Blizzard's
++-- OnEvent -> Update -> SetCooldown path rejects secret cooldown values
++-- on addon-created buttons, so purge idempotently; LAB updates its
++-- buttons itself. The array sweep runs unconditionally only when forced
++-- (creation); at update entry it runs when the central map shows a
++-- re-registration.
++local function PurgeActionButtonDispatchers(button, sweep)
++	local central = ActionBarActionEventsFrame and ActionBarActionEventsFrame.frames;
++	local registered = central and central[button];
++	if registered then central[button] = nil; end
++	if sweep or registered then
++		local frames = ActionBarButtonEventsFrame and ActionBarButtonEventsFrame.frames;
++		if frames then
++			frames[button] = nil;
++			for i = #frames, 1, -1 do
++				if frames[i] == button then table.remove(frames, i) end;
++			end
++		end
++	end
++	button.eventsRegistered = true;
++end
++
+ function lib:CreateButton(id, name, header, config)
+ 	if type(name) ~= "string" then
+ 		error("Usage: CreateButton(id, name. header): Buttons must have a valid name!", 2)
+@@ -316,6 +340,14 @@
+ 
+ 	lib.callbacks:Fire("OnButtonCreated", button)
+ 
++	-- 12.1.7 secrets: never let Blizzard's OnEvent -> Update ->
++	-- SetCooldown path run on this button. Purge dispatcher entries and
++	-- route the mixin entry points to LAB's own implementations.
++	PurgeActionButtonDispatchers(button, true)
++	button.Update = function(self) PurgeActionButtonDispatchers(self); Update(self) end
++	button.OnEvent = Generic.OnButtonEvent
++	button.UpdateAction = Generic.UpdateAction
++
+ 	return button
+ end
+ 
+@@ -1224,8 +1256,439 @@
+ 	end
+ end
+ 
++local CrossbarProviders = setmetatable({}, {__mode = 'k'})
++local CrossbarHover = setmetatable({}, {__mode = 'k'})
++
++local function IsCrossbarY(button)
++	return button == _G.ConsolePortGroupCrossbar_PAD4 or button == _G.CPB_PAD4
++end
++
++local function CanShowTooltip(button)
++	return button.config.tooltip ~= "disabled" and (button.config.tooltip ~= "nocombat" or not InCombatLockdown())
++end
++
++local function EndCrossbarHover(button)
++	CrossbarHover[button] = nil
++	if GameTooltip_GetOwnerForbidden() == button then GameTooltip:Hide() end
++end
++
++local CrossbarItems = setmetatable({}, {__mode = 'k'})
++local CrossbarGlowReason = setmetatable({}, {__mode = 'k'})
++local CrossbarVisual = setmetatable({}, {__mode = 'k'})
++local CrossbarTint = setmetatable({}, {__mode = 'k'})
++local UpdateCrossbarVisual
++
++function lib:SetCrossbarPresentationProvider(button, provider)
++	assert(ButtonRegistry[button], 'expected a LAB widget')
++	CrossbarProviders[button] = provider
++	button:RefreshCrossbarPresentation()
++end
++
++local function CrossbarDisplay(self)
++	local provider = CrossbarProviders[self]
++	local display = provider and provider(self)
++	return display
++end
++
++local function CrossbarTexture(self)
++	local display = CrossbarDisplay(self)
++	return (display and display.texture) or self:GetTexture()
++end
++
++local function CrossbarTooltip(self, display)
++	if not display then return self:SetTooltip() end
++	if IsCrossbarY(self) and display.read then
++		local setter, id = GameTooltip.SetSpellByID, display.id
++		if display.kind == 'item' then
++			setter, id = GameTooltip.SetHyperlink, 'item:' .. id
++		elseif display.kind == 'action' then
++			setter = GameTooltip.SetAction
++		end
++		local ok, result = pcall(setter, GameTooltip, id)
++		if not ok or result == false then return false end
++		GameTooltip:Show()
++		if CrossbarHover[self] then CrossbarHover[self] = 'smart' end
++		return true
++	end
++	if display.kind == 'item' then
++		GameTooltip:SetHyperlink('item:' .. display.id)
++	elseif display.kind == 'action' then
++		GameTooltip:SetAction(display.id)
++	else
++		GameTooltip:SetSpellByID(display.id)
++	end
++	return true
++end
++
++local function CrossbarKnown(value)
++	return (not issecretvalue or not issecretvalue(value)) and (not canaccessvalue or canaccessvalue(value))
++end
++
++local function CrossbarFlag(getter, ...)
++	if not getter then return end
++	local ok, value = pcall(getter, ...)
++	if ok and CrossbarKnown(value) and type(value) == 'boolean' then return value end
++end
++
++local function CrossbarSmartPayload(display)
++	return display and display.key == 'PAD4' and display.read
++		and (display.kind == 'item' or display.kind == 'spell')
++end
++
++-- Also used by ConsolePort's LBG wrapper: the Blizzard alert shim can
++-- reach it without passing through LAB's stock proc event handlers.
++function lib:IsSmartCrossbarGlowOwned(button)
++	return not not CrossbarSmartPayload(CrossbarDisplay(button))
++end
++
++-- Last evaluated presentation state only; no provider, protected API, or visual writes.
++function lib:GetSmartCrossbarGlowState(button)
++	local state = CrossbarVisual[button]
++	return (state == 'neutral' and 'unknown' or state or 'unknown'), CrossbarGlowReason[button] or 'not-evaluated'
++end
++
++local function CrossbarInfoFlag(info, field)
++	if not CrossbarKnown(info) or type(info) ~= 'table' then return end
++	local value = info[field]
++	if CrossbarKnown(value) and type(value) == 'boolean' then return value end
++end
++
++-- Mirror the stamped Smart press-1 conditions without performing a cast.
++-- An unreadable higher-priority condition must not promote a later unit.
++local function CrossbarHostileAlive(unit)
++	local exists = CrossbarFlag(UnitExists, unit)
++	if exists ~= true then return exists end
++	local hostile = CrossbarFlag(UnitCanAttack, 'player', unit)
++	local dead = CrossbarFlag(UnitIsDeadOrGhost, unit)
++	if hostile == false or dead == true then return false end
++	if hostile == true and dead == false then return true end
++end
++
++local function CrossbarSoftItemUnit()
++	local hard = CrossbarHostileAlive('target')
++	if hard == true then return 'target' end
++	if hard == nil then return nil, 'soft-target-unknown' end
++	local enemy = CrossbarHostileAlive('softenemy')
++	if enemy == true then return 'softenemy' end
++	if enemy == nil then return nil, 'soft-target-unknown' end
++	local interact = CrossbarFlag(UnitExists, 'softinteract')
++	if interact == true then return 'softinteract' end
++	return nil, interact == false and 'no-soft-target' or 'soft-target-unknown'
++end
++
++local function CrossbarReadinessCooldown(api, id, item)
++	if item then
++		local getter = api.GetItemCooldown or (C_Container and C_Container.GetItemCooldown)
++		if not getter then return end
++		local ok, start, duration, enabled = pcall(getter, id)
++		if not ok or not CrossbarKnown(start) or not CrossbarKnown(duration) or not CrossbarKnown(enabled)
++			or type(start) ~= 'number' or type(duration) ~= 'number'
++			or (enabled ~= 1 and enabled ~= true) then return end
++		if start == 0 and duration == 0 then return false end
++		local now = GetTime and GetTime()
++		if start > 0 and start < math.huge and duration > 0 and duration < math.huge
++			and type(now) == 'number' and now >= start then return now - start < duration end
++		return
++	end
++	local function activity(getter, allowMissing)
++		if not getter then return end
++		local ok, info = pcall(getter, id)
++		if not ok or not CrossbarKnown(info) then return end
++		if allowMissing and info == nil then return false end
++		return CrossbarInfoFlag(info, 'isActive')
++	end
++	local normal = activity(api.GetSpellCooldown)
++	local loc = activity(api.GetSpellLossOfControlCooldownInfo, true)
++	-- A charge recharge animation does not by itself block another use.
++	if normal == true or loc == true then return true end
++	if normal == false and loc == false then return false end
++end
++
++-- Retail Frost Gem (item 36847, spell 47722, quest 12127): Ice Revenant
++-- (26283) below 35%. Let the positive item range check enforce its 20 yd range.
++local function CrossbarFrostGemObjective(unit)
++	local function read(getter, expected)
++		local ok, value = pcall(getter, unit)
++		if ok and CrossbarKnown(value) and type(value) == expected then return value end
++	end
++	local guid = read(UnitGUID, 'string')
++	if not guid then return 'neutral', 'frost-gem-guid-unknown' end
++	local creature = guid:match('^Creature%-%d+%-%d+%-%d+%-%d+%-(%d+)%-[0-9a-fA-F]+$')
++	if not creature then
++		local kind = guid:match('^([A-Za-z]+)%-')
++		if kind == 'Player' or kind == 'Pet' or kind == 'Vehicle' or kind == 'GameObject' then
++			return 'blocked', 'frost-gem-wrong-unit'
++		end
++		return 'neutral', 'frost-gem-guid-unknown'
++	end
++	if creature ~= '26283' then return 'blocked', 'frost-gem-wrong-unit' end
++	local health, maxHealth = read(UnitHealth, 'number'), read(UnitHealthMax, 'number')
++	if not health or not maxHealth or not (health > 0 and health <= maxHealth and maxHealth < math.huge) then
++		return 'neutral', 'frost-gem-health-unknown'
++	end
++	if health * 100 >= maxHealth * 35 then return 'blocked', 'frost-gem-health-too-high' end
++	return 'matched'
++end
++
++local CrossbarItemObjectives = {
++	[36847] = CrossbarFrostGemObjective,
++}
++
++local function CrossbarRangeEvidence(display)
++	local item = display.kind == 'item'
++	local api = item and C_Item or not item and C_Spell
++	if not api then return nil, 'payload-api-missing' end
++	local input = display.itemInput
++	if input ~= 'soft' and input ~= 'explicit-target' and input ~= 'aim' then
++		return nil, 'input-' .. (input or 'unknown')
++	end
++	local unit, reason = 'target'
++	if input == 'soft' then unit, reason = CrossbarSoftItemUnit() end
++	if not unit then return nil, reason end
++	if CrossbarFlag(UnitExists, unit) ~= true then return nil, 'unit-not-confirmed' end
++	local rangeCheck = item and api.IsItemInRange or not item and api.IsSpellInRange
++	return unit, nil, CrossbarFlag(rangeCheck, display.id, unit)
++end
++
++local function CrossbarReadyState(display, unit, reason, inRange)
++	local id, item = display.id, display.kind == 'item'
++	local api = item and C_Item or not item and C_Spell
++	if not api then return 'neutral', 'payload-api-missing' end
++	local input = display.itemInput
++	local objective = item and CrossbarItemObjectives[id]
++	if objective and input == 'aim' then return 'neutral', 'frost-gem-unit-path-unknown' end
++	local objectiveUnitPath = objective and (input == 'soft' or input == 'explicit-target')
++	local usable = CrossbarFlag(item and api.IsUsableItem or not item and api.IsSpellUsable, id)
++	if not objectiveUnitPath and usable == false then return 'blocked', 'unusable' end
++	local cooldown = CrossbarReadinessCooldown(api, id, item)
++	if not objectiveUnitPath and cooldown == true then return 'blocked', 'active-cooldown' end
++	if not unit then return 'neutral', reason end
++	local objectiveMatched
++	if objectiveUnitPath then
++		local state, objectiveReason = objective(unit)
++		if state ~= 'matched' then return state, objectiveReason end
++		objectiveMatched = true
++		if usable == false then return 'blocked', 'unusable' end
++		if cooldown == true then return 'blocked', 'active-cooldown' end
++	end
++	if inRange == false then return 'blocked', 'out-of-range-' .. unit end
++	local dead = CrossbarFlag(UnitIsDeadOrGhost, unit)
++	if not item then
++		local harmful = CrossbarFlag(api.IsSpellHarmful, id)
++		local helpful = CrossbarFlag(api.IsSpellHelpful, id)
++		if harmful == true and helpful == false then
++			local attack = CrossbarFlag(UnitCanAttack, 'player', unit)
++			if attack == false or dead == true then return 'blocked', 'invalid-hostile-unit' end
++			if attack ~= true then return 'neutral', 'unit-reaction-unknown' end
++		elseif helpful == true and harmful == false then
++			local assist = CrossbarFlag(UnitCanAssist, 'player', unit)
++			if assist == false then return 'blocked', 'invalid-friendly-unit' end
++			if assist ~= true then return 'neutral', 'unit-reaction-unknown' end
++		else
++			return 'neutral', 'spell-targeting-unknown'
++		end
++	end
++	-- Neither ItemHasRange nor a usable flag proves a unit-target requirement
++	-- or a unit match. A cursor macro never uses the hard target as its proxy.
++	if dead ~= false or inRange ~= true then return 'neutral', 'unit-match-not-confirmed' end
++	if usable ~= true then return 'neutral', 'usability-unknown' end
++	if cooldown ~= false then return 'neutral', 'cooldown-unknown' end
++	if item and not objectiveMatched then return 'neutral', 'item-objective-not-confirmed' end
++	return 'ready', 'ready-' .. unit
++end
++
++local function SetCrossbarTint(button, blocked)
++	local texture
++	if blocked and not button.MasqueSkinned then
++		-- An occupied slot draws its icon above the empty-slot background.
++		local icon, background = button.icon, button.SlotBackground
++		if icon and icon:IsVisible() then
++			texture = icon
++		elseif background and background:IsVisible() then
++			texture = background
++		end
++	end
++	local previous = CrossbarTint[button]
++	if previous and (not blocked or previous.texture ~= texture or button.MasqueSkinned) then
++		local old = previous.texture
++		local r, g, b, a = old:GetVertexColor()
++		if r == previous.red and g == previous.green and b == previous.blue and a == previous.alpha then
++			old:SetVertexColor(unpack(previous.color))
++		end
++		CrossbarTint[button] = nil
++		previous = nil
++	end
++	if not texture then return end
++	local r, g, b, a = texture:GetVertexColor()
++	if not previous or r ~= previous.red or g ~= previous.green or b ~= previous.blue or a ~= previous.alpha then
++		previous = {texture = texture, color = {r, g, b, a}}
++		texture:SetVertexColor(0.8, 0.25, 0.25, a)
++		previous.red, previous.green, previous.blue, previous.alpha = texture:GetVertexColor()
++		CrossbarTint[button] = previous
++	end
++end
++
++-- Separate from the proc/readiness renderer and the blocked icon tint.
++local QuestAreaAtlas = 'UI-QuestTrackerButton-QuestItem-Frame-Glow'
++local QuestAreaRegions = setmetatable({}, {__mode = 'k'})
++local function UpdateQuestAreaGlow(button, questID)
++	local visual = QuestAreaRegions[button]
++	local inside = questID and CrossbarFlag(C_Minimap and C_Minimap.IsInsideQuestBlob, questID) == true
++	local icon = inside and button.icon
++	local host = icon and icon:GetParent()
++	if host then
++		if not visual then
++			if not (C_Texture and C_Texture.GetAtlasInfo and C_Texture.GetAtlasInfo(QuestAreaAtlas)) then return end
++			-- Cluster moves its icon to another frame, below its cast and cooldown effects.
++			-- Match the icon's parent: above the empty slot (-8), below the icon (0).
++			local texture = host:CreateTexture(nil, 'BACKGROUND', nil, -7)
++			texture:SetAtlas(QuestAreaAtlas)
++			-- A faint breath, not a proc flash; leave a low steady halo if animation is unavailable.
++			texture:SetAlpha(0.16)
++			local pulse
++			if texture.CreateAnimationGroup then
++				pulse = texture:CreateAnimationGroup()
++				pulse:SetLooping('BOUNCE')
++				local alpha = pulse:CreateAnimation('Alpha')
++				alpha:SetFromAlpha(0.16)
++				alpha:SetToAlpha(0.22)
++				alpha:SetDuration(1.8)
++				alpha:SetSmoothing('IN_OUT')
++			end
++			visual = {texture = texture, pulse = pulse}
++			QuestAreaRegions[button] = visual
++		end
++		if visual.host ~= host or visual.icon ~= icon then
++			if visual.texture:GetParent() ~= host then visual.texture:SetParent(host) end
++			visual.texture:ClearAllPoints()
++			visual.texture:SetPoint('TOPLEFT', icon, 'TOPLEFT', -3, 3)
++			visual.texture:SetPoint('BOTTOMRIGHT', icon, 'BOTTOMRIGHT', 3, -3)
++			visual.host, visual.icon = host, icon
++		end
++		if not visual.active then
++			visual.active = true
++			visual.texture:Show()
++			if visual.pulse then visual.pulse:Play() end
++		end
++	elseif visual and visual.active then
++		visual.active = false
++		if visual.pulse then visual.pulse:Stop() end
++		visual.texture:Hide()
++	end
++end
++
++local CrossbarRangeDots = setmetatable({}, {__mode = 'k'})
++local function UpdateCrossbarRangeDot(button, inRange)
++	local visual = CrossbarRangeDots[button]
++	local icon, hotkey = button.icon, button.HotKey
++	if inRange == nil or not IsCrossbarY(button) or not icon or not hotkey then
++		if visual then visual.dot:Hide() end
++		return
++	end
++	-- Match the stock hotkey layer without changing the real hotkey.
++	local host = hotkey:GetParent()
++	if not visual then
++		local dot = host:CreateFontString(nil, 'OVERLAY', 'NumberFontNormalSmallGray')
++		dot:SetText(RANGE_INDICATOR)
++		visual = {dot = dot, host = host}
++		CrossbarRangeDots[button] = visual
++	end
++	local dot = visual.dot
++	if visual.host ~= host then
++		dot:SetParent(host)
++		visual.host = host
++	end
++	if visual.icon ~= icon then
++		dot:ClearAllPoints()
++		dot:SetPoint('TOPRIGHT', icon, 'TOPRIGHT', -4, -4)
++		visual.icon = icon
++	end
++	local color = inRange and ACTIONBAR_HOTKEY_FONT_COLOR or RED_FONT_COLOR
++	dot:SetVertexColor(color:GetRGB())
++	dot:Show()
++end
++
++-- Movement alone fires no action-bar event, so an unchanged Smart payload
++-- would keep a stale range dot until an unrelated event. Re-evaluate the
++-- tracked Smart-payload buttons when the soft target changes
++-- (PLAYER_SOFT_* events, registered in InitializeEventHandler below)
++-- instead of polling on a timer.
++local CrossbarSmartButtons = setmetatable({}, {__mode = 'k'})
++local function RefreshCrossbarSmartButtons()
++	local stale
++	for button in pairs(CrossbarSmartButtons) do
++		local display = CrossbarDisplay(button)
++		if button:IsVisible() and CrossbarSmartPayload(display) then
++			UpdateCrossbarVisual(button, display)
++		else
++			stale = stale or {}
++			stale[#stale + 1] = button
++		end
++	end
++	if stale then
++		for _, button in ipairs(stale) do CrossbarSmartButtons[button] = nil end
++	end
++end
++function UpdateCrossbarVisual(button, display)
++	local state, reason, inRange
++	if CrossbarSmartPayload(display) then
++		if button:IsVisible() then
++			local unit, unitReason, range = CrossbarRangeEvidence(display)
++			CrossbarSmartButtons[button] = true
++			state, reason = CrossbarReadyState(display, unit, unitReason, range)
++			-- Plain aim can open targeting or auto-select. Its hard-target
++			-- probe still informs legacy tint, but is not next-input proof.
++			if display.itemInput == 'soft' or display.itemInput == 'explicit-target' then inRange = range end
++			if not CrossbarVisual[button] then HideOverlayGlow(button, true) end
++		else
++			reason = 'widget-hidden'
++		end
++	elseif CrossbarGlowReason[button] then
++		reason = button:IsVisible() and 'no-smart-payload' or 'widget-hidden'
++	end
++	local questID = CrossbarSmartPayload(display) and display.kind == 'item' and display.questID
++	-- Area evidence is independent of readiness, range and blocked tint.
++	if not (IsCrossbarY(button) and button:IsVisible() and CrossbarKnown(questID)
++		and type(questID) == 'number' and questID > 0 and questID < math.huge and questID % 1 == 0) then questID = nil end
++	UpdateQuestAreaGlow(button, questID)
++	UpdateCrossbarRangeDot(button, inRange)
++	CrossbarGlowReason[button] = reason
++	SetCrossbarTint(button, state == 'blocked')
++	CrossbarVisual[button] = state
++end
++
++local function CrossbarCooldown(display)
++	local id = display.id
++	if display.kind == 'spell' then
++		-- Forward opaque duration objects; never inspect secret spell timing values.
++		return C_Spell.GetSpellCooldown(id), C_Spell.GetSpellCooldownDuration(id),
++			C_Spell.GetSpellCharges(id), C_Spell.GetSpellChargeDuration(id),
++			C_Spell.GetSpellLossOfControlCooldownInfo(id), C_Spell.GetSpellLossOfControlCooldownDuration(id)
++	end
++	if display.kind == 'action' then
++		local api = C_ActionBar
++		if not api then return end
++		local function query(fn) if fn then return fn(id) end end
++		return query(api.GetActionCooldown), query(api.GetActionCooldownDuration),
++			query(api.GetActionCharges), query(api.GetActionChargeDuration),
++			query(api.GetActionLossOfControlCooldownInfo), query(api.GetActionLossOfControlCooldownDuration)
++	end
++	local getter = (C_Item and C_Item.GetItemCooldown) or (C_Container and C_Container.GetItemCooldown)
++	if not getter then return end
++	local ok, start, duration, enabled = pcall(getter, id)
++	if not ok or not CrossbarKnown(start) or not CrossbarKnown(duration) or not CrossbarKnown(enabled)
++		or type(start) ~= 'number' or type(duration) ~= 'number'
++		or (enabled ~= 1 and enabled ~= true) then return end
++	if not (start > 0 and start < math.huge and duration > 0 and duration < math.huge) then return end
++	local object = C_DurationUtil and C_DurationUtil.CreateDuration and C_DurationUtil.CreateDuration()
++	if not object then return end
++	object:SetTimeFromStart(start, duration, 1)
++	return {isActive = true}, object
++end
++
+ function Generic:OnEnter()
+-	if self.config.tooltip ~= "disabled" and (self.config.tooltip ~= "nocombat" or not InCombatLockdown()) then
++	if IsCrossbarY(self) then CrossbarHover[self] = true end
++	if CanShowTooltip(self) then
+ 		UpdateTooltip(self)
+ 	end
+ 	if KeyBound then
+@@ -1251,6 +1714,7 @@
+ 		UpdateFlyout(self)
+ 	end
+ 
++	if IsCrossbarY(self) or CrossbarHover[self] then return EndCrossbarHover(self) end
+ 	if GameTooltip:IsForbidden() then return end
+ 	GameTooltip:Hide()
+ end
+@@ -1261,6 +1725,8 @@
+ end
+ 
+ function Generic:OnHide()
++	if CrossbarHover[self] then EndCrossbarHover(self) end
++	UpdateCrossbarVisual(self)
+ 	CheckNeedsUpdate(self)
+ end
+ 
+@@ -1429,6 +1895,9 @@
+ 	lib.eventFrame:RegisterEvent("ACTIONBAR_UPDATE_STATE")
+ 	lib.eventFrame:RegisterEvent("ACTIONBAR_UPDATE_COOLDOWN")
+ 	lib.eventFrame:RegisterEvent("PLAYER_TARGET_CHANGED")
++	lib.eventFrame:RegisterEvent("PLAYER_SOFT_ENEMY_CHANGED")
++	lib.eventFrame:RegisterEvent("PLAYER_SOFT_FRIEND_CHANGED")
++	lib.eventFrame:RegisterEvent("PLAYER_SOFT_INTERACT_CHANGED")
+ 	lib.eventFrame:RegisterEvent("TRADE_SKILL_SHOW")
+ 	lib.eventFrame:RegisterEvent("TRADE_SKILL_CLOSE")
+ 
+@@ -1526,7 +1995,11 @@
+ 	elseif (event == "UNIT_INVENTORY_CHANGED" and arg1 == "player") or event == "LEARNED_SPELL_IN_SKILL_LINE" then
+ 		local tooltipOwner = GameTooltip_GetOwnerForbidden()
+ 		if tooltipOwner and ButtonRegistry[tooltipOwner] then
+-			tooltipOwner:SetTooltip()
++			if IsCrossbarY(tooltipOwner) then
++				UpdateTooltip(tooltipOwner)
++			else
++				CrossbarTooltip(tooltipOwner, CrossbarDisplay(tooltipOwner))
++			end
+ 		end
+ 	elseif event == "ACTIONBAR_SLOT_CHANGED" then
+ 		for button in next, ButtonRegistry do
+@@ -1547,7 +2020,7 @@
+ 		-- the attack icon can change when shapeshift form changes, so need to do a quick update here
+ 		-- for performance reasons don't run full updates here, though
+ 		for button in next, ActiveButtons do
+-			local texture = button:GetTexture()
++			local texture = CrossbarTexture(button)
+ 			if texture then
+ 				button.icon:SetTexture(texture)
+ 			end
+@@ -1562,6 +2035,8 @@
+ 		ForAllButtons(UpdateHotkeys)
+ 	elseif event == "PLAYER_TARGET_CHANGED" then
+ 		UpdateRangeTimer()
++	elseif event == "PLAYER_SOFT_ENEMY_CHANGED" or event == "PLAYER_SOFT_FRIEND_CHANGED" or event == "PLAYER_SOFT_INTERACT_CHANGED" then
++		RefreshCrossbarSmartButtons()
+ 	elseif event == "UNIT_FLAGS" or event == "UNIT_AURA" or event == "PET_BAR_UPDATE" then
+ 		-- pet actions can change action button state
+ 		for button in next, ActiveButtons do
+@@ -1808,6 +2283,19 @@
+ 			end
+ 		end
+ 
++		-- The applied payload does not participate in the stock action's range checks.
++		for button in next, CrossbarItems do
++			if button:IsVisible() then
++				local display = CrossbarDisplay(button)
++				if display then
++					if display.kind == 'item' then UpdateUsable(button) end
++					UpdateCrossbarVisual(button, display)
++				else
++					button:RefreshCrossbarPresentation()
++				end
++			end
++		end
++
+ 		-- Update values
+ 		if rangeTimer <= 0 then
+ 			rangeTimer = TOOLTIP_UPDATE_TIME
+@@ -1992,64 +2480,12 @@
+ 	end
+ end
+ 
+-function Update(self)
+-	if self:HasAction() then
+-		ActiveButtons[self] = true
+-		if self._state_type == "action" then
+-			ActionButtons[self] = true
+-			NonActionButtons[self] = nil
+-			if not self.config.actionButtonUI then
+-				ActionButtonsNonUI[self] = true
+-			end
+-		else
+-			ActionButtons[self] = nil
+-			NonActionButtons[self] = true
+-			ActionButtonsNonUI[self] = nil
+-		end
+-		self:SetAlpha(1.0)
+-		UpdateButtonState(self)
+-		UpdateUsable(self)
+-		UpdateCooldown(self)
+-		UpdateFlash(self)
+-	else
+-		ActiveButtons[self] = nil
+-		ActionButtons[self] = nil
+-		NonActionButtons[self] = nil
+-		ActionButtonsNonUI[self] = nil
+-		if gridCounter == 0 and not self.config.showGrid then
+-			self:SetAlpha(0.0)
+-		end
+-		self.cooldown:Hide()
+-		self:SetChecked(false)
+-
+-		if ClearActionButtonCooldowns then
+-			ClearActionButtonCooldowns(self.cooldown, self.chargeCooldown, self.lossOfControlCooldown)
+-		else
+-			ClearChargeCooldown(self)
+-		end
+-
+-		if self.LevelLinkLockIcon then
+-			self.LevelLinkLockIcon:SetShown(false)
+-		end
+-	end
+-
+-	-- Add a green border if button is an equipped item
+-	if self:IsEquipped() and not self.config.hideElements.equipped then
+-		self.Border:SetVertexColor(0, 1.0, 0, 0.35)
+-		self.Border:Show()
+-	else
+-		self.Border:Hide()
+-	end
+-
+-	-- Update Action Text
+-	if not self:IsConsumableOrStackable() then
+-		self.Name:SetText(self:GetActionText())
+-	else
+-		self.Name:SetText("")
+-	end
+-
++local function UpdateCrossbarTexture(self)
+ 	-- Update icon and hotkey
+-	local texture = self:GetTexture()
++	local texture = CrossbarTexture(self)
++	local display = CrossbarProviders[self] and CrossbarDisplay(self)
++	CrossbarItems[self] = display and (display.kind == 'item' or CrossbarSmartPayload(display)) and true or nil
++	SetCrossbarTint(self, false)
+ 
+ 	-- Zone ability button handling
+ 	self.zoneAbilityDisabled = false
+@@ -2104,6 +2540,84 @@
+ 			end
+ 		end
+ 	end
++end
++
++function Generic:RefreshCrossbarPresentation()
++	UpdateCrossbarTexture(self)
++	UpdateUsable(self)
++	UpdateOverlayGlow(self)
++	if Feat_CooldownDurationObject or self:HasAction() then UpdateCooldown(self) end
++	local owner = GameTooltip_GetOwnerForbidden()
++	-- The native route can leave an empty slot without a tooltip owner. A new
++	-- Smart payload can still appear under the same mouse hover.
++	if owner == self or (not owner and CrossbarHover[self] and self:IsVisible() and CrossbarDisplay(self)) then
++		UpdateTooltip(self)
++	end
++end
++
++function Update(self)
++	PurgeActionButtonDispatchers(self)
++	if self:HasAction() then
++		ActiveButtons[self] = true
++		if self._state_type == "action" then
++			ActionButtons[self] = true
++			NonActionButtons[self] = nil
++			if not self.config.actionButtonUI then
++				ActionButtonsNonUI[self] = true
++			end
++		else
++			ActionButtons[self] = nil
++			NonActionButtons[self] = true
++			ActionButtonsNonUI[self] = nil
++		end
++		self:SetAlpha(1.0)
++		UpdateButtonState(self)
++		UpdateUsable(self)
++		UpdateCooldown(self)
++		UpdateFlash(self)
++	else
++		ActiveButtons[self] = nil
++		ActionButtons[self] = nil
++		NonActionButtons[self] = nil
++		ActionButtonsNonUI[self] = nil
++		if gridCounter == 0 and not self.config.showGrid then
++			self:SetAlpha(0.0)
++		end
++		self:SetChecked(false)
++
++		if Feat_CooldownDurationObject and CrossbarDisplay(self) then
++			UpdateCooldown(self)
++		else
++			self.cooldown:Hide()
++			if ClearActionButtonCooldowns then
++				ClearActionButtonCooldowns(self.cooldown, self.chargeCooldown, self.lossOfControlCooldown)
++			else
++				ClearChargeCooldown(self)
++			end
++		end
++
++		if self.LevelLinkLockIcon then
++			self.LevelLinkLockIcon:SetShown(false)
++		end
++	end
++
++	-- Add a green border if button is an equipped item
++	if self:IsEquipped() and not self.config.hideElements.equipped then
++		self.Border:SetVertexColor(0, 1.0, 0, 0.35)
++		self.Border:Show()
++	else
++		self.Border:Hide()
++	end
++
++	-- Update Action Text
++	if not self:IsConsumableOrStackable() then
++		self.Name:SetText(self:GetActionText())
++	else
++		self.Name:SetText("")
++	end
++
++	UpdateCrossbarTexture(self)
++	if CrossbarItems[self] then UpdateUsable(self) end
+ 
+ 	self:UpdateLocal()
+ 
+@@ -2154,6 +2668,33 @@
+ end
+ 
+ function UpdateUsable(self, isUsable, notEnoughMana)
++	local display = CrossbarProviders[self] and CrossbarDisplay(self)
++	if CrossbarSmartPayload(display) then
++		self.icon:SetVertexColor(1, 1, 1)
++		self.icon:SetDesaturated(false)
++		SetCrossbarTint(self, CrossbarVisual[self] == 'blocked')
++		if self.LevelLinkLockIcon then self.LevelLinkLockIcon:SetShown(false) end
++		return
++	end
++	if display and display.kind == 'item' then
++		local items = C_Item
++		local usable = CrossbarFlag(items and items.IsUsableItem, display.id)
++		local inRange
++		if self.config.outOfRangeColoring == 'button' and CrossbarFlag(UnitExists, 'target') == true then
++			inRange = CrossbarFlag(items and items.IsItemInRange, display.id, 'target')
++		end
++		if inRange == false then
++			self.icon:SetVertexColor(unpack(self.config.colors.range))
++		elseif usable == false then
++			self.icon:SetVertexColor(0.4, 0.4, 0.4)
++		else
++			-- Unknown is uncolored, not evidence that the item is quest-ready.
++			self.icon:SetVertexColor(1, 1, 1)
++		end
++		self.icon:SetDesaturated(false)
++		if self.LevelLinkLockIcon then self.LevelLinkLockIcon:SetShown(false) end
++		return
++	end
+ 	-- TODO: make the colors configurable
+ 	-- TODO: allow disabling of the whole recoloring
+ 	if self.config.outOfRangeColoring == "button" and self.outOfRange then
+@@ -2260,14 +2801,31 @@
+ 	end
+ 
+ 	function UpdateCooldown(self)
++		PurgeActionButtonDispatchers(self)
++		local display = CrossbarDisplay(self)
++		UpdateCrossbarVisual(self, display)
++		if display then
++			local info, duration, charge, chargeDuration, loc, locDuration = CrossbarCooldown(display)
++			local replace = self.config.lossOfControlCooldown and CrossbarInfoFlag(loc, 'shouldReplaceNormalCooldown')
++			SetOrClearCooldown(self.cooldown, not replace and CrossbarInfoFlag(info, 'isActive'), duration)
++			SetOrClearCooldown(self.chargeCooldown, not replace and CrossbarInfoFlag(charge, 'isActive'), chargeDuration)
++			SetOrClearCooldown(self.lossOfControlCooldown, self.config.lossOfControlCooldown and CrossbarInfoFlag(loc, 'isActive'), locDuration)
++			return
++		end
++		if not self:HasAction() then
++			SetOrClearCooldown(self.cooldown)
++			SetOrClearCooldown(self.chargeCooldown)
++			SetOrClearCooldown(self.lossOfControlCooldown)
++			return
++		end
+ 		local cooldownInfo = self:GetCooldownInfo() or defaultCooldownInfo
+ 		local chargeInfo = self:GetChargeInfo() or defaultChargeInfo
+ 		local locInfo = self:GetLoCCooldownInfo() or defaultLossOfControlInfo
+ 
+-		local locShouldReplaceCooldown = locInfo.shouldReplaceNormalCooldown and self.config.lossOfControlCooldown
+-		local showLoC = locInfo.isActive and self.config.lossOfControlCooldown
+-		local showCharge = not locShouldReplaceCooldown and chargeInfo.isActive
+-		local showNormal = not locShouldReplaceCooldown and cooldownInfo.isActive
++		local locShouldReplaceCooldown = CrossbarKnown(locInfo.shouldReplaceNormalCooldown) and locInfo.shouldReplaceNormalCooldown and self.config.lossOfControlCooldown
++		local showLoC = CrossbarKnown(locInfo.isActive) and locInfo.isActive and self.config.lossOfControlCooldown
++		local showCharge = not locShouldReplaceCooldown and CrossbarKnown(chargeInfo.isActive) and chargeInfo.isActive
++		local showNormal = not locShouldReplaceCooldown and CrossbarKnown(cooldownInfo.isActive) and cooldownInfo.isActive
+ 
+ 		SetOrClearCooldown(self.cooldown, showNormal, self:GetCooldownDuration())
+ 		SetOrClearCooldown(self.chargeCooldown, showCharge, self:GetChargeDuration())
+@@ -2275,10 +2833,22 @@
+ 	end
+ else
+ 	function UpdateCooldown(self)
++		PurgeActionButtonDispatchers(self)
+ 		local cooldownInfo = self:GetCooldownInfo() or defaultCooldownInfo
+ 		local chargeInfo = self:GetChargeInfo() or defaultChargeInfo
+ 		local lossOfControlInfo = self:GetLoCCooldownInfo() or defaultLossOfControlInfo
+ 
++		-- 12.1.7: the legacy SetCooldown path must never receive secret
++		-- cooldown values; skip the swipe update this tick instead.
++		if not (CrossbarKnown(cooldownInfo.startTime) and CrossbarKnown(cooldownInfo.duration) and CrossbarKnown(cooldownInfo.modRate) and CrossbarKnown(cooldownInfo.isEnabled) and CrossbarKnown(cooldownInfo.isActive)
++			and CrossbarKnown(chargeInfo.currentCharges) and CrossbarKnown(chargeInfo.maxCharges) and CrossbarKnown(chargeInfo.cooldownStartTime) and CrossbarKnown(chargeInfo.cooldownDuration) and CrossbarKnown(chargeInfo.chargeModRate)
++			and CrossbarKnown(lossOfControlInfo.startTime) and CrossbarKnown(lossOfControlInfo.duration) and CrossbarKnown(lossOfControlInfo.modRate) and CrossbarKnown(lossOfControlInfo.isActive)) then
++			self.cooldown:Clear()
++			if self.chargeCooldown then self.chargeCooldown:Clear() end
++			if self.lossOfControlCooldown then self.lossOfControlCooldown:Clear() end
++			return
++		end
++
+ 		if not self.config.lossOfControlCooldown or not lossOfControlInfo.startTime or not lossOfControlInfo.duration then
+ 			lossOfControlInfo = defaultLossOfControlInfo
+ 		end
+@@ -2364,15 +2934,33 @@
+ 
+ function UpdateTooltip(self)
+ 	if GameTooltip:IsForbidden() then return end
++	local display = CrossbarDisplay(self)
++	local smart = IsCrossbarY(self) and display and display.read
++	local restoring
++	if IsCrossbarY(self) then
++		local owner = GameTooltip:GetOwner()
++		if not CanShowTooltip(self) then
++			if owner == self then GameTooltip:Hide() end
++			self.UpdateTooltip = nil
++			return
++		end
++		if smart and owner and owner ~= self then return end
++		if not smart and CrossbarHover[self] == 'smart' then
++			if owner == self then GameTooltip:Hide() end
++			CrossbarHover[self] = true
++			restoring = true
++		end
++	end
+ 	if (GetCVar("UberTooltips") == "1") then
+ 		GameTooltip_SetDefaultAnchor(GameTooltip, self);
+ 	else
+ 		GameTooltip:SetOwner(self, "ANCHOR_RIGHT");
+ 	end
+-	if self:SetTooltip() then
++	if CrossbarTooltip(self, display) then
+ 		self.UpdateTooltip = UpdateTooltip
+ 	else
+ 		self.UpdateTooltip = nil
++		if (smart or restoring) and GameTooltip_GetOwnerForbidden() == self then GameTooltip:Hide() end
+ 	end
+ end
+ 
+@@ -2388,6 +2976,11 @@
+ end
+ 
+ function ShowOverlayGlow(self)
++	-- Native/custom proc alerts describe the stock action, not the provider.
++	local display = CrossbarDisplay(self)
++	if CrossbarSmartPayload(display) then return end
++	if display then return HideOverlayGlow(self) end
++	UpdateCrossbarVisual(self)
+ 	if Feat_UseVanillaOverlayGlow then
+ 		ActionButtonSpellAlertManager:ShowAlert(self)
+ 	elseif LBG then
+@@ -2395,11 +2988,15 @@
+ 	end
+ end
+ 
+-function HideOverlayGlow(self)
++function HideOverlayGlow(self, immediate)
++	if not immediate then
++		if CrossbarSmartPayload(CrossbarDisplay(self)) then return end
++		UpdateCrossbarVisual(self)
++	end
+ 	if Feat_UseVanillaOverlayGlow then
+ 		ActionButtonSpellAlertManager:HideAlert(self)
+ 	elseif LBG then
+-		LBG.HideOverlayGlow(self)
++		LBG.HideOverlayGlow(self, immediate)
+ 	end
+ end
+ 
+@@ -2410,6 +3007,11 @@
+ end
+ 
+ function UpdateOverlayGlow(self)
++	local display = CrossbarDisplay(self)
++	if CrossbarSmartPayload(display) then
++		UpdateCrossbarVisual(self, display)
++		return
++	end
+ 	local spellId = self:GetSpellId()
+ 	if spellId and (CustomOverlayGlowSpells[spellId] or IsSpellOverlayed(spellId)) then
+ 		ShowOverlayGlow(self)
+--- a/ConsolePort/Libs/External/LibButtonGlow-1.0/LibButtonGlow-1.0.lua
++++ b/ConsolePort/Libs/External/LibButtonGlow-1.0/LibButtonGlow-1.0.lua
+@@ -218,11 +218,19 @@
+ 	return overlay
+ end
+ 
+-function lib.ShowOverlayGlow(frame)
++function lib.ShowOverlayGlow(frame, steady)
+ 	if frame.__LBGoverlay then
+-		if frame.__LBGoverlay.animOut:IsPlaying() then
+-			frame.__LBGoverlay.animOut:Stop()
+-			frame.__LBGoverlay.animIn:Play()
++		local overlay = frame.__LBGoverlay
++		if steady then
++			if overlay.animOut:IsPlaying() then overlay.animOut:Stop() end
++			if not overlay:IsShown() or (not overlay.animIn:IsPlaying() and overlay.ants:GetAlpha() ~= 1) then
++				overlay.animIn:Stop()
++				AnimIn_OnFinished(overlay.animIn)
++				overlay:Show()
++			end
++		elseif overlay.animOut:IsPlaying() then
++			overlay.animOut:Stop()
++			overlay.animIn:Play()
+ 		end
+ 	else
+ 		local overlay = GetOverlayGlow()
+@@ -234,7 +242,12 @@
+ 		overlay:SetSize(frameWidth * 1.4, frameHeight * 1.4)
+ 		overlay:SetPoint("TOPLEFT", frame, "TOPLEFT", -frameWidth * 0.2, frameHeight * 0.2)
+ 		overlay:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", frameWidth * 0.2, -frameHeight * 0.2)
+-		overlay.animIn:Play()
++		if steady then
++			AnimIn_OnFinished(overlay.animIn)
++			overlay:Show()
++		else
++			overlay.animIn:Play()
++		end
+ 		frame.__LBGoverlay = overlay
+ 
+ 		if Masque and Masque.UpdateSpellAlert and (not frame.overlay or not issecurevariable(frame, "overlay")) then
+@@ -247,12 +260,17 @@
+ 	end
+ end
+ 
+-function lib.HideOverlayGlow(frame)
++function lib.HideOverlayGlow(frame, immediate)
+ 	if frame.__LBGoverlay then
+ 		if frame.__LBGoverlay.animIn:IsPlaying() then
+ 			frame.__LBGoverlay.animIn:Stop()
+ 		end
+-		if frame:IsVisible() then
++		if immediate then
++			-- Stop before hiding so OnHide cannot recycle this overlay again.
++			local animOut = frame.__LBGoverlay.animOut
++			if animOut:IsPlaying() then animOut:Stop() end
++			OverlayGlowAnimOutFinished(animOut)
++		elseif frame:IsVisible() then
+ 			frame.__LBGoverlay.animOut:Play()
+ 		else
+ 			OverlayGlowAnimOutFinished(frame.__LBGoverlay.animOut)
+--- a/ConsolePort/Libs/Local/ActionButton.lua
++++ b/ConsolePort/Libs/Local/ActionButton.lua
+@@ -486,7 +486,8 @@
+ ---------------------------------------------------------------
+ 
+ local ShowOverlayGlow, HideOverlayGlow = LBG.ShowOverlayGlow, LBG.HideOverlayGlow;
+-function LBG.ShowOverlayGlow(button)
++function LBG.ShowOverlayGlow(button, crossbar)
++	if not crossbar and LAB.IsSmartCrossbarGlowOwned and LAB:IsSmartCrossbarGlowOwned(button) then return end
+ 	if button.OnOverlayGlow then
+ 		button:OnOverlayGlow(true)
+ 	end
+@@ -496,14 +497,35 @@
+ 	return ShowOverlayGlow(button)
+ end
+ 
+-function LBG.HideOverlayGlow(button)
++function LBG.HideOverlayGlow(button, crossbar)
++	if not crossbar and LAB.IsSmartCrossbarGlowOwned and LAB:IsSmartCrossbarGlowOwned(button) then return end
+ 	if button.OnOverlayGlow then
+ 		button:OnOverlayGlow(false)
+ 	end
+ 	if button.HideOverlayGlow then
+ 		return button:HideOverlayGlow(LBG)
+ 	end
+-	return HideOverlayGlow(button)
++	-- Smart readiness is no longer true; don't leave a fading proc alert.
++	return HideOverlayGlow(button, crossbar)
++end
++
++-- Only LAB's still-ready path calls this; never replay an intro on recovery.
++function LBG.EnsureCrossbarGlow(button)
++	if button.EnsureOverlayGlow then
++		return button:EnsureOverlayGlow()
++	end
++	if button.ShowOverlayGlow then
++		-- The only other installed custom renderer is ColorSwatchProc.
++		if button.__LBGoverlaySkin and not button.__procNoSwatch and not button.__swatch then
++			return button:ShowOverlayGlow(LBG)
++		end
++		return
++	end
++	local overlay = button.__LBGoverlay
++	if (not overlay or not overlay:IsShown()) and button.OnOverlayGlow then
++		button:OnOverlayGlow(true)
++	end
++	return ShowOverlayGlow(button, true)
+ end
+ 
+ local AlertFrameDummy = setmetatable({FlipAnim = false}, {__index = function() return nop end})
+--- a/ConsolePort_Bar/Controller/Manager/Manager.lua
++++ b/ConsolePort_Bar/Controller/Manager/Manager.lua
+@@ -2,6 +2,94 @@
+ local Manager, db = Mixin(ConsolePortBarManager, CPAPI.AdvancedSecureMixin), env.db;
+ ---------------------------------------------------------------
+ env.Manager = Manager;
++
++local CrossbarSelection
++
++local function CrossbarOwns(button, entry)
++	if not (Manager:IsVisible() and env:IsActive(button) and button:IsVisible() and button._state_type == 'action'
++		and (entry.read or button._state_action == entry.action)
++		and db.Layers:GetActiveLayer() == entry.layer
++		and db.Layers:GetActiveChord() == entry.chord
++		and GetBindingAction(entry.chord .. entry.key, true) == entry.route) then return false end
++	if entry.read then
++		return rawget(_G, button:GetName()) == button
++	end
++	return button:HasAction()
++end
++
++local function SetCrossbarPresentation(key, widget, layer, chord, kind, id, read)
++	local previous = CrossbarSelection
++	CrossbarSelection = nil
++	if previous then env.LAB:SetCrossbarPresentationProvider(previous.widget, nil) end
++	if not widget then return false end
++	if type(key) ~= 'string' or not key:match('^PAD[%w]+$') or type(layer) ~= 'string'
++		or type(chord) ~= 'string' or (not read and ((kind ~= 'item' and kind ~= 'spell')
++			or type(id) ~= 'number' or id < 1 or id % 1 ~= 0)) then return false end
++	local entry = {key = key, widget = widget, layer = layer, chord = chord,
++		kind = kind, id = id, action = widget._state_action, read = read,
++		route = read and 'CLICK CPEQButton:LeftButton' or ('CLICK %s:LeftButton'):format(widget:GetName())}
++	if not read then
++		entry.texture = (kind == 'item' and C_Item.GetItemIconByID(id))
++			or (kind == 'spell' and C_Spell.GetSpellTexture(id))
++		if not entry.texture or not CrossbarOwns(widget, entry) then return false end
++	end
++	env.LAB:SetCrossbarPresentationProvider(widget, function(button)
++		if read then
++			-- A different layer or native route suppresses Smart without
++			-- forgetting the provider. Read again once Smart owns Y.
++			if not CrossbarOwns(button, entry) then return end
++			local kind, id, texture, itemInput, questID = read()
++			if not texture or (kind ~= 'item' and kind ~= 'spell' and kind ~= 'action')
++				or type(id) ~= 'number' or id < 1 or id % 1 ~= 0 then return end
++			entry.kind, entry.id, entry.texture, entry.itemInput, entry.questID = kind, id, texture, itemInput, questID
++			return entry
++		end
++		if not entry.stale and CrossbarOwns(button, entry) then return entry end
++		entry.stale = true
++	end)
++	CrossbarSelection = entry
++	return true
++end
++
++-- Call with the finalized widget route, not a stock/base binding guess.
++function Manager:SetCrossbarPresentation(key, widget, layer, chord, kind, id)
++	return SetCrossbarPresentation(key, widget, layer, chord, kind, id)
++end
++
++function Manager:SetSmartCrossbarPresentation(widget, read)
++	local entry = CrossbarSelection
++	-- A mount frame can hide both Y widgets while this refresh runs.
++	-- Keep the reader, but let CrossbarOwns fail closed until Y is shown.
++	if not widget and entry and entry.read and entry.read == read then
++		widget = entry.widget
++	end
++	local name = widget and widget:GetName()
++	if (name ~= 'ConsolePortGroupCrossbar_PAD4' and name ~= 'CPB_PAD4') or type(read) ~= 'function' then
++		return SetCrossbarPresentation()
++	end
++	-- Mount/secure visibility callbacks can re-register the same reader.
++	-- Reconcile its current route without manufacturing a native handoff.
++	if entry and entry.widget == widget and entry.read == read then
++		widget:RefreshCrossbarPresentation()
++		return true
++	end
++	return SetCrossbarPresentation('PAD4', widget, '', '', nil, nil, read)
++end
++
++-- Call after binding/visibility transitions and to refresh item cooldowns.
++function Manager:RefreshCrossbarPresentation()
++	local entry = CrossbarSelection
++	if not entry then return end
++	if not entry.read and (entry.stale or not CrossbarOwns(entry.widget, entry)) then
++		self:SetCrossbarPresentation()
++	else
++		entry.widget:RefreshCrossbarPresentation()
++	end
++end
++
++-- Reconcile immediately when ConsolePort announces a modifier/layer change.
++db:RegisterCallback('OnLayerChanged', Manager.RefreshCrossbarPresentation, Manager)
++
+ ---------------------------------------------------------------
+ Manager.Env = {
+ 	_onhide = [[
+--- a/ConsolePort_Bar/Widget/Cluster/Buttons.lua
++++ b/ConsolePort_Bar/Widget/Cluster/Buttons.lua
+@@ -486,7 +486,7 @@
+ 	end
+ end
+ 
+-local function showProcGlow(button)
++local function showProcGlow(button, steady)
+ 	if not button.procGlow then
+ 		createProcGlow(button)
+ 	end
+@@ -505,7 +505,12 @@
+ 		glow:SetTexCoord(border:GetTexCoord())
+ 		burst:SetTexCoord(border:GetTexCoord())
+ 	end
+-	if not ( glow:IsShown() or burst:IsShown() ) then
++	if steady then
++		button.procGlowIntro:Stop()
++		burst:Hide()
++		glow:Show()
++		if not button.procGlowLoop:IsPlaying() then button.procGlowLoop:Play() end
++	elseif not ( glow:IsShown() or burst:IsShown() ) then
+ 		burst:Show()
+ 		button.procGlowIntro:Play()
+ 		if not isMain then
+@@ -522,6 +527,17 @@
+ 	end
+ end
+ 
++function Button:EnsureOverlayGlow()
++	if not self.procGlowTexture then return end
++	if self.procGlowActive and self.procGlow then
++		if self.procGlow:IsShown() and self.procGlowLoop:IsPlaying() then return end
++		if self.mod == NOMOD and self.procGlowBurst:IsShown() and self.procGlowIntro:IsPlaying() then return end
++	end
++	if not self.procGlowActive and self.OnOverlayGlow then self:OnOverlayGlow(true) end
++	self.procGlowActive = true;
++	showProcGlow(self, true)
++end
++
+ function Button:HideOverlayGlow()
+ 	self.procGlowActive = nil;
+ 	if self.procGlow then
+--- a/ConsolePort/Controller/Targeting.lua
++++ b/ConsolePort/Controller/Targeting.lua
+@@ -10,6 +10,7 @@
+ 	'PLAYER_SOFT_FRIEND_CHANGED';
+ 	'PLAYER_SOFT_INTERACT_CHANGED';
+ 	'NAME_PLATE_UNIT_ADDED';
++	'UPDATE_MOUSEOVER_UNIT';
+ }, {
+ 	DirectProxy = {
+ 		trgtEnemy                 = db.Data.Cvar('SoftTargetEnemy');
+@@ -176,6 +177,14 @@
+ -- Sources
+ ---------------------------------------------------------------
+ local Active, isWaiting, focusTimer, expiryTimer = {};
++local attemptID, failedReticle, reticleAttempt, vetoGUID = 0, nil, nil, nil;
++local RecordReticleFailure;
++
++local function InvalidateReticleAttempt(veto)
++	if veto and reticleAttempt then vetoGUID = reticleAttempt.guid end
++	attemptID = attemptID + 1;
++	failedReticle, reticleAttempt = nil, nil;
++end
+ 
+ local function IsTooltipAvailable()
+ 	return not ConsolePort:IsCursorActive()
+@@ -188,11 +197,13 @@
+ 	return Active.source and GameTooltip:IsOwned(UIParent) and GameTooltip:IsShown();
+ end
+ 
+-local function ShowUnitWhenFocused(unit, guid)
++local function ShowUnitWhenFocused(unit, guid, attempt)
+ 	local plate = GetUnitPlate()
+ 	local delay = plate and db('trgtTooltipDelay') or 0;
+ 	if ( delay <= 0 ) then
+-		return ShowUnit(unit, guid, plate)
++		local result = ShowUnit(unit, guid, plate)
++		if result == false then RecordReticleFailure(attempt) end
++		return result
+ 	end
+ 	if GameTooltip:IsOwned(UIParent) then
+ 		GameTooltip:Hide()
+@@ -200,7 +211,9 @@
+ 	focusTimer = C_Timer.NewTimer(delay, function()
+ 		focusTimer = nil;
+ 		if ( GetUnitGUID(unit) == guid and IsTooltipAvailable() ) then
+-			ShowUnit(unit, guid, plate)
++			if ShowUnit(unit, guid, plate) == false then
++				RecordReticleFailure(attempt)
++			end
+ 		end
+ 	end)
+ end
+@@ -246,7 +259,9 @@
+ 
+ function Reticle:Poll(now)
+ 	local guid = db.Mouse.mouseOverGUID;
+-	Acquire(self, guid and GetUnitGUID(self.unit) == guid and guid or nil)
++	guid = guid and GetUnitGUID(self.unit) == guid and guid or nil;
++	if guid ~= self.guid then vetoGUID = nil end
++	Acquire(self, guid)
+ 	return PollTimed(self, now)
+ end
+ 
+@@ -254,13 +269,41 @@
+ 	return db('trgtHardTooltip') and GetUnitGUID(self.unit);
+ end
+ 
++-- Reticle only: hard/soft/interact tokens are not proof of centered world aim.
++local function IsReticleFailureCurrent(attempt)
++	if not attempt or attempt.id ~= attemptID or attempt.guid == vetoGUID
++		or GetTime() >= attempt.expiry then return end
++	if not (db.Mouse.enabled == true and db(Reticle.option) == true and db.Mouse.mouseOverGUID == attempt.guid
++		and GetUnitGUID('mouseover') == attempt.guid and ConsolePort:IsCursorActive() == false
++		and GameTooltip:IsShown() == false and GameTooltip:IsVisible() == false
++		and WorldFrame:IsMouseMotionFocus() == true) then return end
++	local centered = db:GetCVar('GamePadCursorCentering', false);
++	local hover = C_GamePad.GetAllowHoverEventsWithFreeLook;
++	if not (centered == true or (hover and hover() == true)) then return end
++	if Aim:Poll() or Interact:Poll(GetTime()) then return end
++	return true
++end
++
++RecordReticleFailure = function(attempt)
++	local ok, current = pcall(IsReticleFailureCurrent, attempt)
++	if ok and current then failedReticle = attempt end
++end
++
++-- Read-only; nil includes unavailable, superseded and intentionally expired.
++function Targeting:GetReticleTooltipFailure()
++	local failure = failedReticle;
++	local ok, current = pcall(IsReticleFailureCurrent, failure)
++	if ok and current then return failure.id, failure.guid end
++end
++
+ for _, source in ipairs({ Aim, Reticle, Hard, Aimed, Enemy, Friend }) do
+-	function source:Show(guid)
+-		ShowUnitWhenFocused(self.unit, guid)
++	function source:Show(guid, attempt)
++		ShowUnitWhenFocused(self.unit, guid, attempt)
+ 	end
+ end
+ 
+ function Targeting:UpdateTooltip()
++	failedReticle = nil;
+ 	if expiryTimer then
+ 		expiryTimer = expiryTimer:Cancel()
+ 	end
+@@ -274,7 +317,10 @@
+ 	end
+ 	Interact:SetNamePlateShown(source == Interact)
+ 	isWaiting = source and not IsTooltipAvailable() or nil;
+-	if isWaiting then return end;
++	if isWaiting then
++		InvalidateReticleAttempt(true)
++		return;
++	end
+ 
+ 	if ( expiry and expiry < math.huge ) then
+ 		expiryTimer = C_Timer.NewTimer(expiry - now, function()
+@@ -288,6 +334,7 @@
+ 		return;
+ 	end
+ 	if ( showing and source == shown and guid == Active.guid ) then return end;
++	InvalidateReticleAttempt()
+ 	if focusTimer then
+ 		focusTimer = focusTimer:Cancel()
+ 	end
+@@ -299,7 +346,9 @@
+ 		return;
+ 	end
+ 	Active.source, Active.guid = source, guid;
+-	if ( source:Show(guid) == false ) then
++	local attempt = source == Reticle and { id = attemptID; guid = guid; expiry = expiry };
++	reticleAttempt = attempt or nil;
++	if ( source:Show(guid, attempt) == false ) then
+ 		Active.source, Active.guid = nil, nil;
+ 	end
+ end
+@@ -312,6 +361,7 @@
+ 
+ hooksecurefunc(GameTooltip, 'SetOwner', function()
+ 	if isPlacing then return end;
++	InvalidateReticleAttempt(true)
+ 	Detach()
+ 	if Active.source then
+ 		Active.source, Active.guid, isWaiting = nil, nil, true;
+@@ -320,12 +370,23 @@
+ 
+ GameTooltip:HookScript('OnHide', function()
+ 	if isPlacing then return end;
++	failedReticle = nil;
+ 	Detach()
+ 	if ( isWaiting or Active.source ) then
+ 		Targeting:RequestTooltipUpdate()
+ 	end
+ end)
+ 
++GameTooltip:HookScript('OnShow', function()
++	InvalidateReticleAttempt(true)
++end)
++
++function Targeting:UPDATE_MOUSEOVER_UNIT()
++	if not reticleAttempt then return end;
++	local ok, guid = pcall(GetUnitGUID, 'mouseover')
++	if not ok or guid ~= reticleAttempt.guid then InvalidateReticleAttempt() end
++end
++
+ ---------------------------------------------------------------
+ -- Direct proxy updates
+ ---------------------------------------------------------------
+--- a/ConsolePort_Cursor/Controller/Scripts.lua
++++ b/ConsolePort_Cursor/Controller/Scripts.lua
+@@ -340,6 +340,41 @@
+ 				wipe(cachedPins);
+ 			end
+ 
++			local function IsSecret(value)
++				return issecretvalue and issecretvalue(value);
++			end
++
++			-- Simulated hover only: widget layout can do arithmetic on secret text heights.
++			-- Use the native no-tooltip label path, without scheduling a widget refresh.
++			local function EnterMapPin(self)
++				if not AreaPOIPinMixin or self.OnMouseEnter ~= AreaPOIPinMixin.OnMouseEnter
++					or self.TryShowTooltip ~= AreaPOIPinMixin.TryShowTooltip then
++					return self:OnMouseEnter();
++				end
++				local info = self.poiInfo;
++				if IsSecret(info) then return end;
++				if not info or (not IsSecret(info.tooltipWidgetSet) and info.tooltipWidgetSet == nil) then
++					return self:OnMouseEnter();
++				end
++				if IsSecret(info.name) or IsSecret(info.areaPoiID) or not self:HasDisplayName() then return end;
++				if not IsSecret(info.hasUnseenGlow) then self:MarkUnseenIconSeen() end;
++				local name = self:GetDisplayName();
++				if IsSecret(name) then return end;
++				local description = info.description;
++				if IsSecret(description) or not description then description = self.description end;
++				if IsSecret(description) then description = nil end;
++				local map = self:GetMap();
++				map:TriggerEvent("SetAreaLabel", MAP_AREA_LABEL_TYPE.POI, name, description);
++				EventRegistry:TriggerEvent("AreaPOIPin.MouseOver", self, false, info.areaPoiID, name);
++				self:OnLegendPinMouseEnter();
++				if not IsSecret(self.highlightWorldQuestsOnHover) and self.highlightWorldQuestsOnHover then
++					map:TriggerEvent("HighlightMapPins.WorldQuests", self.pinHoverHighlightType);
++				end
++				if not IsSecret(self.highlightVignettesOnHover) and self.highlightVignettesOnHover then
++					map:TriggerEvent("HighlightMapPins.Vignettes", self.pinHoverHighlightType);
++				end
++			end
++
+ 			local function PinTemplateDefaultHandler(map, pinTemplate)
+ 				for pin in map:EnumeratePinsByTemplate(pinTemplate) do
+ 					if worldMapTainted then
+@@ -348,7 +383,7 @@
+ 						cachedPins[pin] = true;
+ 						Scripts.OnEnter[ pin.OnMouseEnter ] = function(self)
+ 							FixCachedPinTaint()
+-							return self:OnMouseEnter()
++							return EnterMapPin(self)
+ 						end;
+ 						Scripts.OnLeave[ pin.OnMouseLeave ] = function(self)
+ 							FixCachedPinTaint()
+--- a/ConsolePort_Bar/Controller/Blizzard/Mainline.lua
++++ b/ConsolePort_Bar/Controller/Blizzard/Mainline.lua
+@@ -4,6 +4,14 @@
+ local Purge = CPAPI.Purge;
+ 
+ local function purgeFromDispatchers(button)
++	-- Retail also dispatches cooldown and slot events through a list of
++	-- button values. Only detach buttons this handler explicitly retired.
++	local list = ActionBarButtonEventsFrame and ActionBarButtonEventsFrame.frames;
++	if list then
++		for key, frame in pairs(list) do
++			if frame == button then list[key] = nil end
++		end
++	end
+ 	if ActionBarActionEventsFrame then
+ 		Purge(ActionBarActionEventsFrame.frames, button)
+ 	end

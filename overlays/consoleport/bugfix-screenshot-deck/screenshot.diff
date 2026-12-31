@@ -1,0 +1,21 @@
+--- baseline/ConsolePort_BugFix.lua	2026-12-05 09:06:19.086705641 +0900
++++ candidate/ConsolePort_BugFix.lua	2026-12-06 22:49:35.001689690 +0900
+@@ -1263,7 +1263,17 @@
+ end
+ 
+ local function slash(msg)
+-	local r = dispatch(tostring(msg or ''))
++	local text = tostring(msg or '')
++	-- Manual slash only; queue and RPC go through dispatch instead.
++	if text:lower():match('^%s*screenshot%s*$') then
++		if type(Screenshot) == 'function' then
++			Screenshot()
++		else
++			say('CPBugFix: Screenshot() is unavailable')
++		end
++		return
++	end
++	local r = dispatch(text)
+ 	emit(r.lines)
+ end
+ 

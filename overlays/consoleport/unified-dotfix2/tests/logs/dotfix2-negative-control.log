@@ -1,0 +1,19 @@
+PASS unknown quest item never positive; red range/cooldown retained
+PASS verified target, HP boundary, opaque readings, input, range, cooldown
+PASS Group stock proc clears at Smart takeover and resumes immediately on handoff
+PASS Cluster Smart never starts intro/loop, native stock proc still starts
+PASS Pinned Blizzard HotKey indicator matches dot glyph and gray/red/hidden semantics
+PASS Applied Smart next macro step controls the dot instead of old hard target
+PASS Group Y native halo stays behind icon and coexists with gray/red static dot and red tint
+PASS Same selected unit/range draw once; cooldown/wrong unit do not fake red; opaque and aim/cursor hide
+PASS Cluster Y follows real skin reparent and preserves cast frame; hide and blob exit stop loop
+PASS Only Y, finite positive quest IDs, unambiguous blob hit and available native atlas
+PASS Area cue without texture animation remains faint and hides on exit
+FAIL dotfix sources: no ticker machinery; soft events registered + handled; no SOFT_TARGET_CHANGED registration: verify-dot-event.lua:319: NewTicker present in LAB
+FAIL dotfix event: softinteract change flips dot gray->red same-frame, no poll/timer: verify-dot-event.lua:344: verify-dot-event.lua:339: attempt to call a nil value (field 'softRefresh')
+PASS dotfix evidence: hard friendly skipped, softenemy decides (macro order)
+FAIL dotfix aim: dot stays hidden (documented absence; bare macro has no unit proof): verify-dot-event.lua:365: attempt to call a nil value (field 'softRefresh')
+FAIL dotfix soft event with payload removed/hidden: no-op after unregister: verify-dot-event.lua:373: attempt to call a nil value (field 'softRefresh')
+FAIL dotfix secret evidence: hidden, no error, no promotion past unreadable hard target: verify-dot-event.lua:388: attempt to call a nil value (field 'softRefresh')
+17 tests, 5 failed
+negative exit=1

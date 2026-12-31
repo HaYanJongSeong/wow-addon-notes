@@ -1,0 +1,69 @@
+--- a/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
++++ b/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
+@@ -1596,11 +1596,12 @@
+ end
+ 
+ -- Movement alone fires no action-bar event, so an unchanged Smart payload
+--- would keep a stale range dot until an unrelated event. Re-evaluate only
+--- buttons currently showing a Smart payload, on one shared ticker.
++-- would keep a stale range dot until an unrelated event. Re-evaluate the
++-- tracked Smart-payload buttons when the soft target changes
++-- (PLAYER_SOFT_* events, registered in InitializeEventHandler below)
++-- instead of polling on a timer.
+ local CrossbarSmartButtons = setmetatable({}, {__mode = 'k'})
+-local CrossbarDotTicker
+-local function CrossbarDotTick()
++local function RefreshCrossbarSmartButtons()
+ 	local stale
+ 	for button in pairs(CrossbarSmartButtons) do
+ 		local display = CrossbarDisplay(button)
+@@ -1612,29 +1613,15 @@
+ 		end
+ 	end
+ 	if stale then
+-		for _, button in ipairs(stale) do
+-			CrossbarSmartButtons[button] = nil
+-			-- One cleanup pass so dot/area/tint do not linger after removal/hide.
+-			UpdateCrossbarVisual(button, CrossbarDisplay(button))
+-		end
+-	end
+-	if not next(CrossbarSmartButtons) and CrossbarDotTicker then
+-		CrossbarDotTicker:Cancel()
+-		CrossbarDotTicker = nil
++		for _, button in ipairs(stale) do CrossbarSmartButtons[button] = nil end
+ 	end
+ end
+-local function EnsureCrossbarDotTicker()
+-	if CrossbarDotTicker or not C_Timer or not C_Timer.NewTicker then return end
+-	CrossbarDotTicker = C_Timer.NewTicker(0.25, CrossbarDotTick)
+-end
+-
+ function UpdateCrossbarVisual(button, display)
+ 	local state, reason, inRange
+ 	if CrossbarSmartPayload(display) then
+ 		if button:IsVisible() then
+ 			local unit, unitReason, range = CrossbarRangeEvidence(display)
+ 			CrossbarSmartButtons[button] = true
+-			EnsureCrossbarDotTicker()
+ 			state, reason = CrossbarReadyState(display, unit, unitReason, range)
+ 			-- Plain aim can open targeting or auto-select. Its hard-target
+ 			-- probe still informs legacy tint, but is not next-input proof.
+@@ -1895,6 +1882,9 @@
+ 	lib.eventFrame:RegisterEvent("ACTIONBAR_UPDATE_STATE")
+ 	lib.eventFrame:RegisterEvent("ACTIONBAR_UPDATE_COOLDOWN")
+ 	lib.eventFrame:RegisterEvent("PLAYER_TARGET_CHANGED")
++	lib.eventFrame:RegisterEvent("PLAYER_SOFT_ENEMY_CHANGED")
++	lib.eventFrame:RegisterEvent("PLAYER_SOFT_FRIEND_CHANGED")
++	lib.eventFrame:RegisterEvent("PLAYER_SOFT_INTERACT_CHANGED")
+ 	lib.eventFrame:RegisterEvent("TRADE_SKILL_SHOW")
+ 	lib.eventFrame:RegisterEvent("TRADE_SKILL_CLOSE")
+ 
+@@ -2032,6 +2022,8 @@
+ 		ForAllButtons(UpdateHotkeys)
+ 	elseif event == "PLAYER_TARGET_CHANGED" then
+ 		UpdateRangeTimer()
++	elseif event == "PLAYER_SOFT_ENEMY_CHANGED" or event == "PLAYER_SOFT_FRIEND_CHANGED" or event == "PLAYER_SOFT_INTERACT_CHANGED" then
++		RefreshCrossbarSmartButtons()
+ 	elseif event == "UNIT_FLAGS" or event == "UNIT_AURA" or event == "PET_BAR_UPDATE" then
+ 		-- pet actions can change action button state
+ 		for button in next, ActiveButtons do

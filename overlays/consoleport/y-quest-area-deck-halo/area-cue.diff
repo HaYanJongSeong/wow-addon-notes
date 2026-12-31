@@ -1,0 +1,55 @@
+--- a/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
++++ b/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
+@@ -1506,32 +1506,36 @@
+ 			-- Match the icon's parent: above the empty slot (-8), below the icon (0).
+ 			local texture = host:CreateTexture(nil, 'BACKGROUND', nil, -7)
+ 			texture:SetAtlas(QuestAreaAtlas)
+-			texture:SetAlpha(0.35)
+-			local pulse = texture:CreateAnimationGroup()
+-			pulse:SetLooping('BOUNCE')
+-			local alpha = pulse:CreateAnimation('Alpha')
+-			alpha:SetFromAlpha(0.35)
+-			alpha:SetToAlpha(0.52)
+-			alpha:SetDuration(1.5)
+-			alpha:SetSmoothing('IN_OUT')
+-			visual = {texture = texture, pulse = pulse}
++			-- A faint breath, not a proc flash; leave a low steady halo if animation is unavailable.
++			texture:SetAlpha(0.16)
++			local pulse
++			if texture.CreateAnimationGroup then
++				pulse = texture:CreateAnimationGroup()
++				pulse:SetLooping('BOUNCE')
++				local alpha = pulse:CreateAnimation('Alpha')
++				alpha:SetFromAlpha(0.16)
++				alpha:SetToAlpha(0.22)
++				alpha:SetDuration(1.8)
++				alpha:SetSmoothing('IN_OUT')
++			end
++			visual = {texture = texture, pulse = pulse}
+ 			QuestAreaRegions[button] = visual
+ 		end
+ 		if visual.host ~= host or visual.icon ~= icon then
+ 			if visual.texture:GetParent() ~= host then visual.texture:SetParent(host) end
+ 			visual.texture:ClearAllPoints()
+-			visual.texture:SetPoint('TOPLEFT', icon, 'TOPLEFT', -5, 5)
+-			visual.texture:SetPoint('BOTTOMRIGHT', icon, 'BOTTOMRIGHT', 5, -5)
++			visual.texture:SetPoint('TOPLEFT', icon, 'TOPLEFT', -3, 3)
++			visual.texture:SetPoint('BOTTOMRIGHT', icon, 'BOTTOMRIGHT', 3, -3)
+ 			visual.host, visual.icon = host, icon
+ 		end
+ 		if not visual.active then
+-			visual.active = true
+-			visual.texture:Show()
+-			visual.pulse:Play()
++			visual.active = true
++			visual.texture:Show()
++			if visual.pulse then visual.pulse:Play() end
+ 		end
+ 	elseif visual and visual.active then
+-		visual.active = false
+-		visual.pulse:Stop()
++		visual.active = false
++		if visual.pulse then visual.pulse:Stop() end
+ 		visual.texture:Hide()
+ 	end
+ end

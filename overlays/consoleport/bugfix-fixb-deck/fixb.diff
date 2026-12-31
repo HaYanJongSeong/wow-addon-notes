@@ -1,0 +1,74 @@
+--- baseline/ConsolePort_BugFix.lua	2026-12-06 23:40:17.641749236 +0900
++++ candidate/ConsolePort_BugFix.lua	2026-12-06 23:40:17.008750747 +0900
+@@ -981,7 +981,7 @@
+ 	return lines
+ end
+ 
+-local USAGE = 'CPBugFix: /cpbugfix state | key | macro | cpeq | click | rpc | status | dump | clear'
++local USAGE = 'CPBugFix: /cpbugfix state | key | macro | cpeq | click | rpc | status | dump | clear | fixb (manual only)'
+ 
+ local function statusLines()
+ 	local d = db.diag
+@@ -1536,9 +1536,61 @@
+ end
+ 
+ -- Slash command. Registering a chat command writes no saved data by itself.
++local function fixb()
++	local combat = clickCombatState()
++	if combat ~= false then
++		return combat and 'not allowed in combat' or 'combat state unavailable'
++	end
++
++	local target = 'CPEQ_Clear'
++	local okIndex, index = safeCall(rawget(_G, 'GetMacroIndexByName'), target)
++	if not okIndex then return 'macro lookup unavailable' end
++	if type(index) ~= 'number' or not readable(index) or index < 1 or index % 1 ~= 0 then
++		return target .. ' not found'
++	end
++	local getInfo = rawget(_G, 'GetMacroInfo')
++	if type(getInfo) ~= 'function' then return 'GetMacroInfo unavailable' end
++	local okInfo, name, icon, body = pcall(getInfo, index)
++	if not okInfo or not readable(name) or name ~= target then return target .. ' not found by exact name' end
++	if type(body) ~= 'string' or not readable(body) or not body:find('%S')
++		or body:find('%z') or body:gsub('\r\n', ''):find('\r', 1, true) then
++		return 'invalid ' .. target .. ' body'
++	end
++
++	local present = {}
++	for line in (body .. '\n'):gmatch('([^\n]*)\n') do
++		present[line:match('^%s*(.-)%s*$'):lower()] = true
++	end
++	local prefix = {}
++	for _, line in ipairs({ '/stopspelltarget', '/stopcasting' }) do
++		if not present[line] then prefix[#prefix + 1] = line end
++	end
++	local newline = body:match('\r?\n') or '\n'
++	local updated = #prefix > 0 and (table.concat(prefix, newline) .. newline .. body) or body
++	if #updated > 255 then return target .. ' would exceed 255 bytes' end
++	if #prefix == 0 then return target .. ' already has both stop lines' end
++
++	-- Same body-only signature as Blizzard_MacroUI. No create/binding fallback.
++	local okEdit = safeCall(rawget(_G, 'EditMacro'), index, nil, nil, updated)
++	if not okEdit then return 'EditMacro unavailable or blocked; check ' .. target end
++	local okAfter, afterName, afterIcon, afterBody = pcall(getInfo, index)
++	if not okAfter or not readable(afterName) or not readable(afterIcon) or not readable(icon)
++		or not readable(afterBody) or afterName ~= name or afterIcon ~= icon or afterBody ~= updated then
++		return 'EditMacro readback mismatch; inspect ' .. target .. ' before retrying'
++	end
++	return target .. ' updated and verified'
++end
++
+ if type(rawget(_G, 'SlashCmdList')) == 'table' then
+ 	_G.SLASH_CPBUGFIX1 = '/cpbugfix'
+-	_G.SlashCmdList['CPBUGFIX'] = function(msg) slash(msg) end
++	_G.SlashCmdList['CPBUGFIX'] = function(msg)
++		local text = tostring(msg or ''):lower()
++		if text:match('^%s*fixb%s*$') then
++			say('CPBugFix fixb: ' .. fixb())
++		else
++			slash(msg)
++		end
++	end
+ end
+ 
+ -- KEPT AT FILE SCOPE, deliberately NOT inside the ADDON_LOADED handler: the

@@ -1,0 +1,10 @@
+{
+  "executable": "/usr/bin/luajit",
+  "arguments": ["tests/navigation.lua", "$HOME/WowAddon/PadForRetail"],
+  "working_directory": "$HOME/WowAddon/PadForRetail",
+  "events": [],
+  "timeout_ms": 30000,
+  "finish_ms": 1000,
+  "watched_paths": [],
+  "normalization": {"pids": true, "ports": false, "paths": false}
+}

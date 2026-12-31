@@ -1,0 +1,8 @@
+[Unit]
+Description=Retry ConsolePort overlay verification after a busy game or update
+[Timer]
+OnStartupSec=40s
+OnUnitInactiveSec=5min
+AccuracySec=10s
+[Install]
+WantedBy=timers.target

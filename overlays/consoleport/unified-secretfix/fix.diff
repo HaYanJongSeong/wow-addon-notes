@@ -1,0 +1,85 @@
+--- a/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
++++ b/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
+@@ -316,6 +316,25 @@
+ 
+ 	lib.callbacks:Fire("OnButtonCreated", button)
+ 
++	-- 12.1.7 secrets: template OnLoad registers this button with Blizzard's
++	-- action dispatchers (ActionBarButtonEventsFrame via tinsert,
++	-- ActionBarActionEventsFrame via mixin Update). LAB updates its buttons
++	-- itself, so remove the button from both dispatchers and stop mixin
++	-- Update from re-registering it (eventsRegistered). Blizzard's
++	-- OnEvent -> Update -> SetCooldown path rejects secret cooldown values
++	-- on these addon-created buttons.
++	if ActionBarActionEventsFrame and ActionBarActionEventsFrame.frames then
++		ActionBarActionEventsFrame.frames[button] = nil
++	end
++	if ActionBarButtonEventsFrame and ActionBarButtonEventsFrame.frames then
++		local frames = ActionBarButtonEventsFrame.frames
++		frames[button] = nil
++		for i = #frames, 1, -1 do
++			if frames[i] == button then table.remove(frames, i) end
++		end
++	end
++	button.eventsRegistered = true
++
+ 	return button
+ end
+ 
+@@ -2761,10 +2780,10 @@
+ 		local chargeInfo = self:GetChargeInfo() or defaultChargeInfo
+ 		local locInfo = self:GetLoCCooldownInfo() or defaultLossOfControlInfo
+ 
+-		local locShouldReplaceCooldown = locInfo.shouldReplaceNormalCooldown and self.config.lossOfControlCooldown
+-		local showLoC = locInfo.isActive and self.config.lossOfControlCooldown
+-		local showCharge = not locShouldReplaceCooldown and chargeInfo.isActive
+-		local showNormal = not locShouldReplaceCooldown and cooldownInfo.isActive
++		local locShouldReplaceCooldown = CrossbarKnown(locInfo.shouldReplaceNormalCooldown) and locInfo.shouldReplaceNormalCooldown and self.config.lossOfControlCooldown
++		local showLoC = CrossbarKnown(locInfo.isActive) and locInfo.isActive and self.config.lossOfControlCooldown
++		local showCharge = not locShouldReplaceCooldown and CrossbarKnown(chargeInfo.isActive) and chargeInfo.isActive
++		local showNormal = not locShouldReplaceCooldown and CrossbarKnown(cooldownInfo.isActive) and cooldownInfo.isActive
+ 
+ 		SetOrClearCooldown(self.cooldown, showNormal, self:GetCooldownDuration())
+ 		SetOrClearCooldown(self.chargeCooldown, showCharge, self:GetChargeDuration())
+@@ -2776,6 +2795,17 @@
+ 		local chargeInfo = self:GetChargeInfo() or defaultChargeInfo
+ 		local lossOfControlInfo = self:GetLoCCooldownInfo() or defaultLossOfControlInfo
+ 
++		-- 12.1.7: the legacy SetCooldown path must never receive secret
++		-- cooldown values; skip the swipe update this tick instead.
++		if not (CrossbarKnown(cooldownInfo.startTime) and CrossbarKnown(cooldownInfo.duration) and CrossbarKnown(cooldownInfo.modRate) and CrossbarKnown(cooldownInfo.isEnabled) and CrossbarKnown(cooldownInfo.isActive)
++			and CrossbarKnown(chargeInfo.currentCharges) and CrossbarKnown(chargeInfo.maxCharges) and CrossbarKnown(chargeInfo.cooldownStartTime) and CrossbarKnown(chargeInfo.cooldownDuration) and CrossbarKnown(chargeInfo.chargeModRate)
++			and CrossbarKnown(lossOfControlInfo.startTime) and CrossbarKnown(lossOfControlInfo.duration) and CrossbarKnown(lossOfControlInfo.modRate) and CrossbarKnown(lossOfControlInfo.isActive)) then
++			self.cooldown:Clear()
++			if self.chargeCooldown then self.chargeCooldown:Clear() end
++			if self.lossOfControlCooldown then self.lossOfControlCooldown:Clear() end
++			return
++		end
++
+ 		if not self.config.lossOfControlCooldown or not lossOfControlInfo.startTime or not lossOfControlInfo.duration then
+ 			lossOfControlInfo = defaultLossOfControlInfo
+ 		end
+--- a/ConsolePort_SmartExtraButton/Presentation.lua
++++ b/ConsolePort_SmartExtraButton/Presentation.lua
+@@ -659,6 +659,21 @@
+ 		S.button:HookScript('OnShow', lootRefresh.queueSmartCrossbarRefresh)
+ 		S.button:HookScript('OnHide', lootRefresh.queueSmartCrossbarRefresh)
+ 	end
++	-- 12.1.7 secrets: template OnLoad registers CPEQButton with Blizzard's
++	-- action dispatchers; its OnEvent -> Update -> SetCooldown path rejects
++	-- secret cooldown values on this addon-created secure button. Smart
++	-- updates CPEQButton itself, so remove it from both dispatchers.
++	if ActionBarActionEventsFrame and ActionBarActionEventsFrame.frames then
++		ActionBarActionEventsFrame.frames[S.button] = nil
++	end
++	if ActionBarButtonEventsFrame and ActionBarButtonEventsFrame.frames then
++		local frames = ActionBarButtonEventsFrame.frames
++		frames[S.button] = nil
++		for i = #frames, 1, -1 do
++			if frames[i] == S.button then table.remove(frames, i) end
++		end
++	end
++	S.button.eventsRegistered = true
+ 	-- ActionButtonUseKeyDown과 무관하게 이 버튼은 키를 뗄 때만 실행한다.
+ 	S.button:SetAttribute('useOnKeyDown', false)
+ 	-- The S.button is the binding target while it is shown. Since 0.11.0 the

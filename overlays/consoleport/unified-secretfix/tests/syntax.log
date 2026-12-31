@@ -1,0 +1,3 @@
+luac -p + luajit -b on fixed candidate files
+OK stage-secretfix/candidate/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
+OK stage-secretfix/candidate/ConsolePort_SmartExtraButton/Presentation.lua

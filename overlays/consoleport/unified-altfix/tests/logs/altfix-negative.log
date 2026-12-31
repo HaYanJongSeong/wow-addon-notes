@@ -1,0 +1,7 @@
+lua: verify-altfix.lua:10: -- WoW's secure [mod:alt] evaluation does not see
+stack traceback:
+	[C]: in function 'assert'
+	verify-altfix.lua:10: in local 'seg'
+	verify-altfix.lua:34: in main chunk
+	[C]: in ?
+exit=1 (extraction abort expected: watcher block absent)

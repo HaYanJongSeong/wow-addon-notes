@@ -1,0 +1,13 @@
+PASS unknown quest item never positive; red range/cooldown retained
+PASS verified target, HP boundary, opaque readings, input, range, cooldown
+PASS Group stock proc clears at Smart takeover and resumes immediately on handoff
+PASS Cluster Smart never starts intro/loop, native stock proc still starts
+PASS Pinned Blizzard HotKey indicator matches dot glyph and gray/red/hidden semantics
+PASS Applied Smart next macro step controls the dot instead of old hard target
+PASS Group Y native halo stays behind icon and coexists with gray/red static dot and red tint
+PASS Same selected unit/range draw once; cooldown/wrong unit do not fake red; opaque and aim/cursor hide
+PASS Cluster Y follows real skin reparent and preserves cast frame; hide and blob exit stop loop
+PASS Only Y, finite positive quest IDs, unambiguous blob hit and available native atlas
+PASS Area cue without texture animation remains faint and hides on exit
+11 tests, 0 failed
+range exit=0

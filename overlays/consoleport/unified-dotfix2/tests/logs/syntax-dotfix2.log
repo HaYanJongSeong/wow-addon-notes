@@ -1,0 +1,3 @@
+luac -p + luajit -b (dotfix2 LAB + Presentation candidate)
+OK LAB
+OK Presentation

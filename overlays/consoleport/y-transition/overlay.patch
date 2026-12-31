@@ -1,0 +1,109 @@
+--- a/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
++++ b/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
+@@ -1502,6 +1502,7 @@
+ 	elseif CrossbarGlowReason[button] then
+ 		reason = button:IsVisible() and 'no-smart-payload' or 'widget-hidden'
+ 	end
++	local previousReason = CrossbarGlowReason[button]
+ 	CrossbarGlowReason[button] = reason
+ 	SetCrossbarTint(button, state == 'blocked')
+ 	local previous = CrossbarVisual[button]
+@@ -1512,12 +1513,27 @@
+ 	end
+ 	CrossbarVisual[button] = state
+ 	if state == 'ready' then
+-		ShowOverlayGlow(button, true)
++		if (previousReason == 'no-smart-payload' or previousReason == 'widget-hidden')
++			and LBG and LBG.EnsureCrossbarGlow then
++			-- Returning to Smart: discard a native proc/fade and restore
++			-- the steady visual, including the renderer's alpha state.
++			HideOverlayGlow(button, true)
++			LBG.EnsureCrossbarGlow(button)
++		else
++			ShowOverlayGlow(button, true)
++		end
+ 	elseif not stockReconcile and (previous == 'ready' or (not previous and state)) then
+ 		HideOverlayGlow(button, true)
+ 	end
+ end
+ 
++-- Shared renderer: a native show must not inherit the old Smart loop.
++function lib:ReleaseSmartCrossbarGlow(button)
++	if CrossbarVisual[button] ~= 'ready' then return end
++	UpdateCrossbarVisual(button, nil, true)
++	HideOverlayGlow(button, true)
++end
++
+ local function CrossbarCooldown(display)
+ 	local id = display.id
+ 	if display.kind == 'spell' then
+@@ -2823,9 +2839,8 @@
+ 		local display = CrossbarDisplay(self)
+ 		if CrossbarSmartPayload(display) then return end
+ 		if display then return HideOverlayGlow(self) end
+-		local alreadyReady = CrossbarVisual[self] == 'ready'
++		lib:ReleaseSmartCrossbarGlow(self)
+ 		UpdateCrossbarVisual(self, nil, true)
+-		if alreadyReady then return end
+ 	end
+ 	if Feat_UseVanillaOverlayGlow then
+ 		ActionButtonSpellAlertManager:ShowAlert(self)
+@@ -2837,6 +2852,7 @@
+ function HideOverlayGlow(self, crossbar)
+ 	if not crossbar then
+ 		if CrossbarSmartPayload(CrossbarDisplay(self)) then return end
++		lib:ReleaseSmartCrossbarGlow(self)
+ 		UpdateCrossbarVisual(self, nil, true)
+ 	end
+ 	if Feat_UseVanillaOverlayGlow then
+--- a/ConsolePort/Libs/Local/ActionButton.lua
++++ b/ConsolePort/Libs/Local/ActionButton.lua
+@@ -487,7 +487,10 @@
+ 
+ local ShowOverlayGlow, HideOverlayGlow = LBG.ShowOverlayGlow, LBG.HideOverlayGlow;
+ function LBG.ShowOverlayGlow(button, crossbar)
+-	if not crossbar and LAB.IsSmartCrossbarGlowOwned and LAB:IsSmartCrossbarGlowOwned(button) then return end
++	if not crossbar then
++		if LAB.IsSmartCrossbarGlowOwned and LAB:IsSmartCrossbarGlowOwned(button) then return end
++		if LAB.ReleaseSmartCrossbarGlow then LAB:ReleaseSmartCrossbarGlow(button) end
++	end
+ 	if button.OnOverlayGlow then
+ 		button:OnOverlayGlow(true)
+ 	end
+@@ -498,7 +501,10 @@
+ end
+ 
+ function LBG.HideOverlayGlow(button, crossbar)
+-	if not crossbar and LAB.IsSmartCrossbarGlowOwned and LAB:IsSmartCrossbarGlowOwned(button) then return end
++	if not crossbar then
++		if LAB.IsSmartCrossbarGlowOwned and LAB:IsSmartCrossbarGlowOwned(button) then return end
++		if LAB.ReleaseSmartCrossbarGlow then LAB:ReleaseSmartCrossbarGlow(button) end
++	end
+ 	if button.OnOverlayGlow then
+ 		button:OnOverlayGlow(false)
+ 	end
+--- a/ConsolePort_Bar/Controller/Manager/Manager.lua
++++ b/ConsolePort_Bar/Controller/Manager/Manager.lua
+@@ -57,10 +57,22 @@
+ end
+ 
+ function Manager:SetSmartCrossbarPresentation(widget, read)
++	local entry = CrossbarSelection
++	-- A mount frame can hide both Y widgets while this refresh runs.
++	-- Keep the reader, but let CrossbarOwns fail closed until Y is shown.
++	if not widget and entry and entry.read and entry.read == read then
++		widget = entry.widget
++	end
+ 	local name = widget and widget:GetName()
+ 	if (name ~= 'ConsolePortGroupCrossbar_PAD4' and name ~= 'CPB_PAD4') or type(read) ~= 'function' then
+ 		return SetCrossbarPresentation()
+ 	end
++	-- Mount/secure visibility callbacks can re-register the same reader.
++	-- Reconcile its current route without manufacturing a native handoff.
++	if entry and entry.widget == widget and entry.read == read then
++		widget:RefreshCrossbarPresentation()
++		return true
++	end
+ 	return SetCrossbarPresentation('PAD4', widget, '', '', nil, nil, read)
+ end
+ 

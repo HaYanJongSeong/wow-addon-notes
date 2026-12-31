@@ -1,0 +1,73 @@
+--- a/ConsolePort/Controller/Layers.lua
++++ b/ConsolePort/Controller/Layers.lua
+@@ -923,6 +923,8 @@
+ -- One state driver per modifier, plus a proxy per modifier while a
+ -- tap gesture claims its chord.
+ ---------------------------------------------------------------
++local SetAltPadWatcher;
++
+ function Layers:ReleaseModifiers()
+ 	if InCombatLockdown() then return end;
+ 	self.modifierSignature = nil;
+@@ -933,6 +935,7 @@
+ 		UnregisterStateDriver(self, 'layermod'..index)
+ 	end
+ 	self.driverCount = 0;
++	SetAltPadWatcher(false);
+ 	ClearOverrideBindings(self)
+ 	self:Execute(CPAPI.ConvertSecureBody([[
+ 		ENABLED = false;
+@@ -973,6 +976,45 @@
+ 		tostring(db('layersOrdered')));
+ end
+ 
++-- WoW's secure [mod:alt] evaluation does not see gamepad-emulated Alt
++-- (e.g. RB as PADRSHOULDER), unlike Shift/Ctrl, so the ALT- layermod
++-- driver never fires from the pad. Watch the pad state directly (the
++-- reliable source GamepadAPI:GetModifiersHeld uses) and drive
++-- OnModifier for ALT- on transitions only. The WoW driver stays
++-- registered in SetModifiers for physical Alt; OnModifier ignores
++-- duplicate transitions.
++local altPadWatcher;
++local altPadHeld, altPadTimer = false, 0;
++
++local function DriveAltModifier(down)
++	Layers:Execute(CPAPI.FormatSecureBody({down = down and '1' or '0'}, [[ self::OnModifier('ALT-', {down}) ]]))
++end
++
++function SetAltPadWatcher(enabled)
++	if not enabled then
++		altPadHeld = false;
++		if altPadWatcher then altPadWatcher:Hide() end;
++		return;
++	end
++	if not altPadWatcher then
++		altPadWatcher = CreateFrame('Frame');
++		altPadWatcher:SetScript('OnUpdate', function(_, elapsed)
++			altPadTimer = altPadTimer + elapsed;
++			if altPadTimer < 0.05 then return end;
++			altPadTimer = 0;
++			local held = db.Gamepad:GetModifiersHeld()['ALT'] ~= nil;
++			if held == altPadHeld then return end;
++			altPadHeld = held;
++			if held then
++				DriveAltModifier(true);
++			elseif not (IsAltKeyDown and IsAltKeyDown()) then
++				DriveAltModifier(false);
++			end
++		end);
++	end
++	altPadWatcher:Show();
++end
++
+ function Layers:SetModifiers()
+ 	if InCombatLockdown() then return end;
+ 	local signature = self:GetModifierSignature();
+@@ -1009,6 +1051,7 @@
+ 		RegisterStateDriver(self, 'layermod'..index, ('[mod:%s] 1; 0'):format(prefix))
+ 	end
+ 	self.driverCount = index;
++	SetAltPadWatcher(db.Gamepad.Index.Modifier.Prefix['ALT-'] ~= nil);
+ 	self:Execute(CPAPI.ConvertSecureBody([[
+ 		ENABLED = true;
+ 		self::ClearState()

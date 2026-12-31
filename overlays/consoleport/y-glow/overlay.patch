@@ -1,0 +1,205 @@
+--- a/ConsolePort/Libs/External/LibButtonGlow-1.0/LibButtonGlow-1.0.lua
++++ b/ConsolePort/Libs/External/LibButtonGlow-1.0/LibButtonGlow-1.0.lua
+@@ -218,11 +218,19 @@
+ 	return overlay
+ end
+ 
+-function lib.ShowOverlayGlow(frame)
++function lib.ShowOverlayGlow(frame, steady)
+ 	if frame.__LBGoverlay then
+-		if frame.__LBGoverlay.animOut:IsPlaying() then
+-			frame.__LBGoverlay.animOut:Stop()
+-			frame.__LBGoverlay.animIn:Play()
++		local overlay = frame.__LBGoverlay
++		if steady then
++			if overlay.animOut:IsPlaying() then overlay.animOut:Stop() end
++			if not overlay:IsShown() or (not overlay.animIn:IsPlaying() and overlay.ants:GetAlpha() ~= 1) then
++				overlay.animIn:Stop()
++				AnimIn_OnFinished(overlay.animIn)
++				overlay:Show()
++			end
++		elseif overlay.animOut:IsPlaying() then
++			overlay.animOut:Stop()
++			overlay.animIn:Play()
+ 		end
+ 	else
+ 		local overlay = GetOverlayGlow()
+@@ -234,7 +242,12 @@
+ 		overlay:SetSize(frameWidth * 1.4, frameHeight * 1.4)
+ 		overlay:SetPoint("TOPLEFT", frame, "TOPLEFT", -frameWidth * 0.2, frameHeight * 0.2)
+ 		overlay:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", frameWidth * 0.2, -frameHeight * 0.2)
+-		overlay.animIn:Play()
++		if steady then
++			AnimIn_OnFinished(overlay.animIn)
++			overlay:Show()
++		else
++			overlay.animIn:Play()
++		end
+ 		frame.__LBGoverlay = overlay
+ 
+ 		if Masque and Masque.UpdateSpellAlert and (not frame.overlay or not issecurevariable(frame, "overlay")) then
+@@ -247,12 +260,17 @@
+ 	end
+ end
+ 
+-function lib.HideOverlayGlow(frame)
++function lib.HideOverlayGlow(frame, immediate)
+ 	if frame.__LBGoverlay then
+ 		if frame.__LBGoverlay.animIn:IsPlaying() then
+ 			frame.__LBGoverlay.animIn:Stop()
+ 		end
+-		if frame:IsVisible() then
++		if immediate then
++			-- Stop before hiding so OnHide cannot recycle this overlay again.
++			local animOut = frame.__LBGoverlay.animOut
++			if animOut:IsPlaying() then animOut:Stop() end
++			OverlayGlowAnimOutFinished(animOut)
++		elseif frame:IsVisible() then
+ 			frame.__LBGoverlay.animOut:Play()
+ 		else
+ 			OverlayGlowAnimOutFinished(frame.__LBGoverlay.animOut)
+--- a/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
++++ b/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
+@@ -1395,20 +1395,25 @@
+ 		return 'neutral', 'frost-gem-health-unknown'
+ 	end
+ 	if health * 100 >= maxHealth * 35 then return 'blocked', 'frost-gem-health-too-high' end
++	return 'matched'
+ end
+ 
++local CrossbarItemObjectives = {
++	[36847] = CrossbarFrostGemObjective,
++}
++
+ local function CrossbarReadyState(display)
+ 	local id, item = display.id, display.kind == 'item'
+ 	local api = item and C_Item or not item and C_Spell
+ 	if not api then return 'neutral', 'payload-api-missing' end
+ 	local input = display.itemInput
+-	local frostGem = item and id == 36847
+-	if frostGem and input == 'aim' then return 'neutral', 'frost-gem-unit-path-unknown' end
+-	local frostUnitPath = frostGem and (input == 'soft' or input == 'explicit-target')
++	local objective = item and CrossbarItemObjectives[id]
++	if objective and input == 'aim' then return 'neutral', 'frost-gem-unit-path-unknown' end
++	local objectiveUnitPath = objective and (input == 'soft' or input == 'explicit-target')
+ 	local usable = CrossbarFlag(item and api.IsUsableItem or not item and api.IsSpellUsable, id)
+-	if not frostUnitPath and usable == false then return 'blocked', 'unusable' end
++	if not objectiveUnitPath and usable == false then return 'blocked', 'unusable' end
+ 	local cooldown = CrossbarReadinessCooldown(api, id, item)
+-	if not frostUnitPath and cooldown == true then return 'blocked', 'active-cooldown' end
++	if not objectiveUnitPath and cooldown == true then return 'blocked', 'active-cooldown' end
+ 	if input == 'unknown' or input == 'cursor' or input == 'confirm' then
+ 		return 'neutral', 'input-' .. input
+ 	end
+@@ -1419,9 +1424,11 @@
+ 	-- An explicit anchor is also generated for ground items. Without an
+ 	-- independently verified payload requirement it does not prove a blocker.
+ 	if exists ~= true then return 'neutral', 'unit-not-confirmed' end
+-	if frostUnitPath then
+-		local state, objectiveReason = CrossbarFrostGemObjective(unit)
+-		if state then return state, objectiveReason end
++	local objectiveMatched
++	if objectiveUnitPath then
++		local state, objectiveReason = objective(unit)
++		if state ~= 'matched' then return state, objectiveReason end
++		objectiveMatched = true
+ 		if usable == false then return 'blocked', 'unusable' end
+ 		if cooldown == true then return 'blocked', 'active-cooldown' end
+ 	end
+@@ -1449,6 +1456,7 @@
+ 	if dead ~= false or inRange ~= true then return 'neutral', 'unit-match-not-confirmed' end
+ 	if usable ~= true then return 'neutral', 'usability-unknown' end
+ 	if cooldown ~= false then return 'neutral', 'cooldown-unknown' end
++	if item and not objectiveMatched then return 'neutral', 'item-objective-not-confirmed' end
+ 	return 'ready', 'ready-' .. unit
+ end
+ 
+@@ -1497,7 +1505,11 @@
+ 	CrossbarGlowReason[button] = reason
+ 	SetCrossbarTint(button, state == 'blocked')
+ 	local previous = CrossbarVisual[button]
+-	if previous == state then return end
++	if previous == state then
++		-- Readiness can outlive the renderer. Restore only its steady visual.
++		if state == 'ready' and LBG and LBG.EnsureCrossbarGlow then LBG.EnsureCrossbarGlow(button) end
++		return
++	end
+ 	CrossbarVisual[button] = state
+ 	if state == 'ready' then
+ 		ShowOverlayGlow(button, true)
+--- a/ConsolePort/Libs/Local/ActionButton.lua
++++ b/ConsolePort/Libs/Local/ActionButton.lua
+@@ -505,9 +505,29 @@
+ 	if button.HideOverlayGlow then
+ 		return button:HideOverlayGlow(LBG)
+ 	end
+-	return HideOverlayGlow(button)
++	-- Smart readiness is no longer true; don't leave a fading proc alert.
++	return HideOverlayGlow(button, crossbar)
+ end
+ 
++-- Only LAB's still-ready path calls this; never replay an intro on recovery.
++function LBG.EnsureCrossbarGlow(button)
++	if button.EnsureOverlayGlow then
++		return button:EnsureOverlayGlow()
++	end
++	if button.ShowOverlayGlow then
++		-- The only other installed custom renderer is ColorSwatchProc.
++		if button.__LBGoverlaySkin and not button.__procNoSwatch and not button.__swatch then
++			return button:ShowOverlayGlow(LBG)
++		end
++		return
++	end
++	local overlay = button.__LBGoverlay
++	if (not overlay or not overlay:IsShown()) and button.OnOverlayGlow then
++		button:OnOverlayGlow(true)
++	end
++	return ShowOverlayGlow(button, true)
++end
++
+ local AlertFrameDummy = setmetatable({FlipAnim = false}, {__index = function() return nop end})
+ 
+ local function OnAlertFrameShown(self)
+--- a/ConsolePort_Bar/Widget/Cluster/Buttons.lua
++++ b/ConsolePort_Bar/Widget/Cluster/Buttons.lua
+@@ -486,7 +486,7 @@
+ 	end
+ end
+ 
+-local function showProcGlow(button)
++local function showProcGlow(button, steady)
+ 	if not button.procGlow then
+ 		createProcGlow(button)
+ 	end
+@@ -505,7 +505,12 @@
+ 		glow:SetTexCoord(border:GetTexCoord())
+ 		burst:SetTexCoord(border:GetTexCoord())
+ 	end
+-	if not ( glow:IsShown() or burst:IsShown() ) then
++	if steady then
++		button.procGlowIntro:Stop()
++		burst:Hide()
++		glow:Show()
++		if not button.procGlowLoop:IsPlaying() then button.procGlowLoop:Play() end
++	elseif not ( glow:IsShown() or burst:IsShown() ) then
+ 		burst:Show()
+ 		button.procGlowIntro:Play()
+ 		if not isMain then
+@@ -522,6 +527,17 @@
+ 	end
+ end
+ 
++function Button:EnsureOverlayGlow()
++	if not self.procGlowTexture then return end
++	if self.procGlowActive and self.procGlow then
++		if self.procGlow:IsShown() and self.procGlowLoop:IsPlaying() then return end
++		if self.mod == NOMOD and self.procGlowBurst:IsShown() and self.procGlowIntro:IsPlaying() then return end
++	end
++	if not self.procGlowActive and self.OnOverlayGlow then self:OnOverlayGlow(true) end
++	self.procGlowActive = true;
++	showProcGlow(self, true)
++end
++
+ function Button:HideOverlayGlow()
+ 	self.procGlowActive = nil;
+ 	if self.procGlow then

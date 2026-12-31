@@ -1,0 +1,184 @@
+--- a/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
++++ b/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
+@@ -1402,7 +1402,23 @@
+ 	[36847] = CrossbarFrostGemObjective,
+ }
+ 
+-local function CrossbarReadyState(display)
++local function CrossbarRangeEvidence(display)
++	local item = display.kind == 'item'
++	local api = item and C_Item or not item and C_Spell
++	if not api then return nil, 'payload-api-missing' end
++	local input = display.itemInput
++	if input ~= 'soft' and input ~= 'explicit-target' and input ~= 'aim' then
++		return nil, 'input-' .. (input or 'unknown')
++	end
++	local unit, reason = 'target'
++	if input == 'soft' then unit, reason = CrossbarSoftItemUnit() end
++	if not unit then return nil, reason end
++	if CrossbarFlag(UnitExists, unit) ~= true then return nil, 'unit-not-confirmed' end
++	local rangeCheck = item and api.IsItemInRange or not item and api.IsSpellInRange
++	return unit, nil, CrossbarFlag(rangeCheck, display.id, unit)
++end
++
++local function CrossbarReadyState(display, unit, reason, inRange)
+ 	local id, item = display.id, display.kind == 'item'
+ 	local api = item and C_Item or not item and C_Spell
+ 	if not api then return 'neutral', 'payload-api-missing' end
+@@ -1414,16 +1430,7 @@
+ 	if not objectiveUnitPath and usable == false then return 'blocked', 'unusable' end
+ 	local cooldown = CrossbarReadinessCooldown(api, id, item)
+ 	if not objectiveUnitPath and cooldown == true then return 'blocked', 'active-cooldown' end
+-	if input == 'unknown' or input == 'cursor' or input == 'confirm' then
+-		return 'neutral', 'input-' .. input
+-	end
+-	local unit, reason = 'target'
+-	if input == 'soft' then unit, reason = CrossbarSoftItemUnit() end
+ 	if not unit then return 'neutral', reason end
+-	local exists = CrossbarFlag(UnitExists, unit)
+-	-- An explicit anchor is also generated for ground items. Without an
+-	-- independently verified payload requirement it does not prove a blocker.
+-	if exists ~= true then return 'neutral', 'unit-not-confirmed' end
+ 	local objectiveMatched
+ 	if objectiveUnitPath then
+ 		local state, objectiveReason = objective(unit)
+@@ -1432,8 +1439,6 @@
+ 		if usable == false then return 'blocked', 'unusable' end
+ 		if cooldown == true then return 'blocked', 'active-cooldown' end
+ 	end
+-	local rangeCheck = item and api.IsItemInRange or not item and api.IsSpellInRange
+-	local inRange = CrossbarFlag(rangeCheck, id, unit)
+ 	if inRange == false then return 'blocked', 'out-of-range-' .. unit end
+ 	local dead = CrossbarFlag(UnitIsDeadOrGhost, unit)
+ 	if not item then
+@@ -1540,11 +1545,47 @@
+ 	end
+ end
+ 
+-function UpdateCrossbarVisual(button, display, stockReconcile)
+-	local state, reason
+-	if CrossbarSmartPayload(display) then
+-		if button:IsVisible() then
+-			state, reason = CrossbarReadyState(display)
++local CrossbarRangeDots = setmetatable({}, {__mode = 'k'})
++local function UpdateCrossbarRangeDot(button, inRange)
++	local visual = CrossbarRangeDots[button]
++	local icon, hotkey = button.icon, button.HotKey
++	if inRange == nil or not IsCrossbarY(button) or not icon or not hotkey then
++		if visual then visual.dot:Hide() end
++		return
++	end
++	-- Match the stock hotkey layer without changing the real hotkey.
++	local host = hotkey:GetParent()
++	if not visual then
++		local dot = host:CreateFontString(nil, 'OVERLAY', 'NumberFontNormalSmallGray')
++		dot:SetText(RANGE_INDICATOR)
++		visual = {dot = dot, host = host}
++		CrossbarRangeDots[button] = visual
++	end
++	local dot = visual.dot
++	if visual.host ~= host then
++		dot:SetParent(host)
++		visual.host = host
++	end
++	if visual.icon ~= icon then
++		dot:ClearAllPoints()
++		dot:SetPoint('TOPRIGHT', icon, 'TOPRIGHT', -4, -4)
++		visual.icon = icon
++	end
++	local color = inRange and ACTIONBAR_HOTKEY_FONT_COLOR or RED_FONT_COLOR
++	dot:SetVertexColor(color:GetRGB())
++	dot:Show()
++end
++
++function UpdateCrossbarVisual(button, display)
++	local state, reason, inRange
++	if CrossbarSmartPayload(display) then
++		if button:IsVisible() then
++			local unit, unitReason, range = CrossbarRangeEvidence(display)
++			state, reason = CrossbarReadyState(display, unit, unitReason, range)
++			-- Plain aim can open targeting or auto-select. Its hard-target
++			-- probe still informs legacy tint, but is not next-input proof.
++			if display.itemInput == 'soft' or display.itemInput == 'explicit-target' then inRange = range end
++			if not CrossbarVisual[button] then HideOverlayGlow(button, true) end
+ 		else
+ 			reason = 'widget-hidden'
+ 		end
+@@ -1552,25 +1593,15 @@
+ 		reason = button:IsVisible() and 'no-smart-payload' or 'widget-hidden'
+ 	end
+ 	local questID = CrossbarSmartPayload(display) and display.kind == 'item' and display.questID
+-	-- The precise readiness effect wins; the area rim may coexist with red.
+-	if not (state ~= 'ready' and IsCrossbarY(button) and button:IsVisible() and CrossbarKnown(questID)
++	-- Area evidence is independent of readiness, range and blocked tint.
++	if not (IsCrossbarY(button) and button:IsVisible() and CrossbarKnown(questID)
+ 		and type(questID) == 'number' and questID > 0 and questID < math.huge and questID % 1 == 0) then questID = nil end
+ 	UpdateQuestAreaGlow(button, questID)
+-	CrossbarGlowReason[button] = reason
+-	SetCrossbarTint(button, state == 'blocked')
+-	local previous = CrossbarVisual[button]
+-	if previous == state then
+-		-- Readiness can outlive the renderer. Restore only its steady visual.
+-		if state == 'ready' and LBG and LBG.EnsureCrossbarGlow then LBG.EnsureCrossbarGlow(button) end
+-		return
+-	end
+-	CrossbarVisual[button] = state
+-	if state == 'ready' then
+-		ShowOverlayGlow(button, true)
+-	elseif not stockReconcile and (previous == 'ready' or (not previous and state)) then
+-		HideOverlayGlow(button, true)
+-	end
+-end
++	UpdateCrossbarRangeDot(button, inRange)
++	CrossbarGlowReason[button] = reason
++	SetCrossbarTint(button, state == 'blocked')
++	CrossbarVisual[button] = state
++end
+ 
+ local function CrossbarCooldown(display)
+ 	local id = display.id
+@@ -2871,32 +2902,28 @@
+ 	end
+ end
+ 
+-function ShowOverlayGlow(self, crossbar)
+-	-- Native/custom proc alerts describe the stock action, not the provider.
+-	if not crossbar then
+-		local display = CrossbarDisplay(self)
+-		if CrossbarSmartPayload(display) then return end
+-		if display then return HideOverlayGlow(self) end
+-		local alreadyReady = CrossbarVisual[self] == 'ready'
+-		UpdateCrossbarVisual(self, nil, true)
+-		if alreadyReady then return end
+-	end
++function ShowOverlayGlow(self)
++	-- Native/custom proc alerts describe the stock action, not the provider.
++	local display = CrossbarDisplay(self)
++	if CrossbarSmartPayload(display) then return end
++	if display then return HideOverlayGlow(self) end
++	UpdateCrossbarVisual(self)
+ 	if Feat_UseVanillaOverlayGlow then
+ 		ActionButtonSpellAlertManager:ShowAlert(self)
+ 	elseif LBG then
+-		LBG.ShowOverlayGlow(self, crossbar)
++		LBG.ShowOverlayGlow(self)
+ 	end
+ end
+ 
+-function HideOverlayGlow(self, crossbar)
+-	if not crossbar then
+-		if CrossbarSmartPayload(CrossbarDisplay(self)) then return end
+-		UpdateCrossbarVisual(self, nil, true)
++function HideOverlayGlow(self, immediate)
++	if not immediate then
++		if CrossbarSmartPayload(CrossbarDisplay(self)) then return end
++		UpdateCrossbarVisual(self)
+ 	end
+ 	if Feat_UseVanillaOverlayGlow then
+ 		ActionButtonSpellAlertManager:HideAlert(self)
+ 	elseif LBG then
+-		LBG.HideOverlayGlow(self, crossbar)
++		LBG.HideOverlayGlow(self, immediate)
+ 	end
+ end
+ 

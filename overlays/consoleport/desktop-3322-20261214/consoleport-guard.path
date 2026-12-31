@@ -1,0 +1,13 @@
+[Unit]
+Description=Watch ConsolePort overlay files for replacement
+[Path]
+PathChanged=%h/@ROOT@/World of Warcraft/_retail_/Interface/AddOns/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
+PathChanged=%h/@ROOT@/World of Warcraft/_retail_/Interface/AddOns/ConsolePort/Libs/External/LibButtonGlow-1.0/LibButtonGlow-1.0.lua
+PathChanged=%h/@ROOT@/World of Warcraft/_retail_/Interface/AddOns/ConsolePort/Libs/Local/ActionButton.lua
+PathChanged=%h/@ROOT@/World of Warcraft/_retail_/Interface/AddOns/ConsolePort_Bar/Controller/Manager/Manager.lua
+PathChanged=%h/@ROOT@/World of Warcraft/_retail_/Interface/AddOns/ConsolePort_Bar/Widget/Cluster/Buttons.lua
+PathChanged=%h/@ROOT@/World of Warcraft/_retail_/Interface/AddOns/ConsolePort/Controller/Targeting.lua
+PathChanged=%h/@ROOT@/World of Warcraft/_retail_/Interface/AddOns/ConsolePort_Cursor/Controller/Scripts.lua
+PathChanged=%h/@ROOT@/World of Warcraft/_retail_/Interface/AddOns/ConsolePort_Bar/Controller/Blizzard/Mainline.lua
+[Install]
+WantedBy=default.target

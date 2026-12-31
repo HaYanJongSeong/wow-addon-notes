@@ -1,0 +1,44 @@
+--- a/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
++++ b/ConsolePort/Libs/External/LibActionButton-1.0/LibActionButton-1.0.lua
+@@ -1497,24 +1497,33 @@
+ local function UpdateQuestAreaGlow(button, questID)
+ 	local visual = QuestAreaRegions[button]
+ 	local inside = questID and CrossbarFlag(C_Minimap and C_Minimap.IsInsideQuestBlob, questID) == true
+-	if inside then
++	local icon = inside and button.icon
++	local host = icon and icon:GetParent()
++	if host then
+ 		if not visual then
+ 			if not (C_Texture and C_Texture.GetAtlasInfo and C_Texture.GetAtlasInfo(QuestAreaAtlas)) then return end
+-			local texture = button:CreateTexture(nil, 'OVERLAY', nil, 2)
++			-- Cluster moves its icon to another frame, below its cast and cooldown effects.
++			-- Match the icon's parent: above the empty slot (-8), below the icon (0).
++			local texture = host:CreateTexture(nil, 'BACKGROUND', nil, -7)
+ 			texture:SetAtlas(QuestAreaAtlas)
+-			texture:SetPoint('TOPLEFT', button, 'TOPLEFT', -3, 3)
+-			texture:SetPoint('BOTTOMRIGHT', button, 'BOTTOMRIGHT', 3, -3)
+-			texture:SetAlpha(0.5)
++			texture:SetAlpha(0.35)
+ 			local pulse = texture:CreateAnimationGroup()
+ 			pulse:SetLooping('BOUNCE')
+ 			local alpha = pulse:CreateAnimation('Alpha')
+-			alpha:SetFromAlpha(0.5)
+-			alpha:SetToAlpha(0.65)
+-			alpha:SetDuration(1.35)
++			alpha:SetFromAlpha(0.35)
++			alpha:SetToAlpha(0.52)
++			alpha:SetDuration(1.5)
+ 			alpha:SetSmoothing('IN_OUT')
+ 			visual = {texture = texture, pulse = pulse}
+ 			QuestAreaRegions[button] = visual
+ 		end
++		if visual.host ~= host or visual.icon ~= icon then
++			if visual.texture:GetParent() ~= host then visual.texture:SetParent(host) end
++			visual.texture:ClearAllPoints()
++			visual.texture:SetPoint('TOPLEFT', icon, 'TOPLEFT', -5, 5)
++			visual.texture:SetPoint('BOTTOMRIGHT', icon, 'BOTTOMRIGHT', 5, -5)
++			visual.host, visual.icon = host, icon
++		end
+ 		if not visual.active then
+ 			visual.active = true
+ 			visual.texture:Show()

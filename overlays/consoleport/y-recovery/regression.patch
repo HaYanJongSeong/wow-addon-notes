@@ -1,0 +1,75 @@
+--- a/tests/smart-extra-button.lua
++++ b/tests/smart-extra-button.lua
+@@ -4256,6 +4256,7 @@
+ 	local registered = 0
+ 	for _ in pairs(T.events) do registered = registered + 1 end
+ 	local expected = SOURCE:find("RegisterEventSafe(events, 'ACTIONBAR_UPDATE_USABLE')", 1, true) and 27 or 26
++	if SOURCE:find("RegisterEventSafe(events, 'PLAYER_MOUNT_DISPLAY_CHANGED')", 1, true) then expected = expected + 1 end
+ 	check(registered == expected,
+ 		'AI1: the other events are registered (got ' .. tostring(registered) .. ')')
+ 	check(T.events.ADDON_LOADED == true and T.events.PLAYER_LOGIN == true
+@@ -4847,11 +4848,13 @@
+ 		return s:sub(a, assert(s:find(last, a + #first, true), last) - 1)
+ 	end
+ 	local id, requests, loaded, extra, jobs = nil, {}, {}, false, {}
++	local layer, chord, mounted = '', '', false
++	local modifiedRoute = 'CLICK ConsolePortPetRing:LeftButton'
+ 	local name = 'ConsolePortGroupCrossbar_PAD4'
+ 	local widget = { _state_type = 'action', _state_action = 12, MasqueSkinned = true, icon = {} }
+ 	function widget:GetName() return name end
+ 	function widget:IsVisible() return true end
+-	function widget:GetTexture() return extra and 900 or 800 end
++	function widget:GetTexture() return extra and 900 or (mounted and 700 or 800) end
+ 	function widget.icon:SetTexture(texture) self.texture = texture end
+ 	function widget.icon:SetDesaturated() end
+ 	function widget.icon:Show() end
+@@ -4865,7 +4868,7 @@
+ 	local manager = { IsVisible = function() return true end }
+ 	local env = {LAB = lib, IsActive = function(_, w) return w == widget end}
+ 	local managerEnv = setmetatable({Manager = manager, env = env,
+-		db = {Layers = {GetActiveLayer = function() return '' end, GetActiveChord = function() return '' end}}}, {__index = G})
++		db = {Layers = {GetActiveLayer = function() return layer end, GetActiveChord = function() return chord end}}}, {__index = G})
+ 	setfenv(assert(loadchunk(extract('Manager.lua', 'local CrossbarSelection', "db:RegisterCallback('OnLayerChanged'"))), managerEnv)()
+ 	local T, M = loadMod({ noEqb = true, modelOwnerBindings = true, pad4Action = 'EXTRAACTIONBUTTON1',
+ 		hasExtraActionBar = function() return extra end, setup = function(ctx)
+@@ -4896,9 +4899,10 @@
+ 			end
+ 			local base = G.GetBindingAction
+ 			G.GetBindingAction = function(key, effective)
++				if key == 'ALT-PAD4' then return modifiedRoute end
+ 				if effective and key == 'PAD4' then
+ 					local b = ctx.frames.CPEQButton
+-					if b and b.overrides.PAD4 then return 'CLICK CPEQButton:LeftButton' end
++					if not mounted and b and b.overrides.PAD4 then return 'CLICK CPEQButton:LeftButton' end
+ 					return 'CLICK ' .. name .. ':ControllerInput'
+ 				end
+ 				return base(key)
+@@ -4930,6 +4934,28 @@
+ 	check(requests[id] == 1, 'loot: repeated bag events do not duplicate pending requests')
+ 	loaded[id] = true; T.fireEvent('ITEM_DATA_LOAD_RESULT', id, true)
+ 	check(payload(id), 'loot: successful load immediately stamps payload and the real LAB PAD4 icon without a click')
++	for _, mod in ipairs({'ALT-', 'CTRL-', 'ALT-', 'CTRL-'}) do
++		layer, chord = mod, mod
++		manager:RefreshCrossbarPresentation()
++		check(widget.icon.texture == 800 and T.button.overrides.PAD4 == T.button
++			and G.GetBindingAction('ALT-PAD4', true) == modifiedRoute,
++			'Y recovery: modifier suppresses only Smart presentation')
++		layer, chord = '', ''
++		manager:RefreshCrossbarPresentation()
++		check(payload(id), 'Y recovery: modifier release restores the applied icon without a Smart event or press')
++	end
++	T.fireEvent('ACTIONBAR_UPDATE_STATE') -- isolate the mount case from the modifier regression above
++	mounted, widget._state_action = true, 72
++	manager:RefreshCrossbarPresentation()
++	T.fireEvent('PLAYER_MOUNT_DISPLAY_CHANGED')
++	frame()
++	check(widget.icon.texture == 700 and T.button.attrs.item == 'item:' .. id,
++		'Y recovery: temporary mount route displays its native texture without clearing the payload')
++	T.fireEvent('PLAYER_MOUNT_DISPLAY_CHANGED')
++	mounted, widget._state_action = false, 12
++	frame()
++	check(payload(id), 'Y recovery: dismount reconciles the restored route next frame without a press')
++	T.fireEvent('ACTIONBAR_UPDATE_STATE') -- isolate the pre-existing native-handoff case
+ 	extra = true; T.fireEvent('UPDATE_EXTRA_ACTIONBAR'); T.button:SetAttribute('state-visible', 'hide'); frame()
+ 	check(widget.icon.texture == 900 and not T.button.overrides.PAD4 and T.button.attrs.type == 'action',
+ 		'loot: native extra action takes PAD4 and the native texture')

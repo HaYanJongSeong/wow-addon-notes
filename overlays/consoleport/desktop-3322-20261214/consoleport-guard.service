@@ -1,0 +1,7 @@
+[Unit]
+Description=Verify known ConsolePort overlay after updates
+[Service]
+Type=oneshot
+SuccessExitStatus=3
+UMask=0077
+ExecStart=/usr/bin/python3 -I -B %h/.local/share/consoleport-guard/guard.py --addons %h/@ROOT@/World\x20of\x20Warcraft/_retail_/Interface/AddOns --backup %h/.local/state/consoleport-guard --apply

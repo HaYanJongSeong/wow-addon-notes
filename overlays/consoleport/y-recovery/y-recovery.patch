@@ -1,0 +1,108 @@
+--- a/ConsolePort_Bar/Controller/Manager/Manager.lua
++++ b/ConsolePort_Bar/Controller/Manager/Manager.lua
+@@ -7,36 +7,43 @@
+ 
+ local function CrossbarOwns(button, entry)
+ 	if not (Manager:IsVisible() and env:IsActive(button) and button:IsVisible() and button._state_type == 'action'
+-		and button._state_action == entry.action
++		and (entry.read or button._state_action == entry.action)
+ 		and db.Layers:GetActiveLayer() == entry.layer
+ 		and db.Layers:GetActiveChord() == entry.chord
+ 		and GetBindingAction(entry.chord .. entry.key, true) == entry.route) then return false end
+ 	if entry.read then
+-		local kind, id, texture, itemInput = entry.read()
+-		if rawget(_G, button:GetName()) ~= button or kind ~= entry.kind or id ~= entry.id or texture ~= entry.texture then
+-			return false
+-		end
+-		entry.itemInput = itemInput
+-		return true
++		return rawget(_G, button:GetName()) == button
+ 	end
+ 	return button:HasAction()
+ end
+ 
+-local function SetCrossbarPresentation(key, widget, layer, chord, kind, id, read, texture)
++local function SetCrossbarPresentation(key, widget, layer, chord, kind, id, read)
+ 	local previous = CrossbarSelection
+ 	CrossbarSelection = nil
+ 	if previous then env.LAB:SetCrossbarPresentationProvider(previous.widget, nil) end
+ 	if not widget then return false end
+ 	if type(key) ~= 'string' or not key:match('^PAD[%w]+$') or type(layer) ~= 'string'
+-		or type(chord) ~= 'string' or (kind ~= 'item' and kind ~= 'spell' and not (read and kind == 'action'))
+-		or type(id) ~= 'number' or id < 1 or id % 1 ~= 0 then return false end
++		or type(chord) ~= 'string' or (not read and ((kind ~= 'item' and kind ~= 'spell')
++			or type(id) ~= 'number' or id < 1 or id % 1 ~= 0)) then return false end
+ 	local entry = {key = key, widget = widget, layer = layer, chord = chord,
+ 		kind = kind, id = id, action = widget._state_action, read = read,
+ 		route = read and 'CLICK CPEQButton:LeftButton' or ('CLICK %s:LeftButton'):format(widget:GetName())}
+-	entry.texture = texture or (kind == 'item' and C_Item.GetItemIconByID(id))
+-		or (kind == 'spell' and C_Spell.GetSpellTexture(id))
+-	if not entry.texture or not CrossbarOwns(widget, entry) then return false end
++	if not read then
++		entry.texture = (kind == 'item' and C_Item.GetItemIconByID(id))
++			or (kind == 'spell' and C_Spell.GetSpellTexture(id))
++		if not entry.texture or not CrossbarOwns(widget, entry) then return false end
++	end
+ 	env.LAB:SetCrossbarPresentationProvider(widget, function(button)
++		if read then
++			-- A different layer or native route suppresses Smart without
++			-- forgetting the provider. Read again once Smart owns Y.
++			if not CrossbarOwns(button, entry) then return end
++			local kind, id, texture, itemInput = read()
++			if not texture or (kind ~= 'item' and kind ~= 'spell' and kind ~= 'action')
++				or type(id) ~= 'number' or id < 1 or id % 1 ~= 0 then return end
++			entry.kind, entry.id, entry.texture, entry.itemInput = kind, id, texture, itemInput
++			return entry
++		end
+ 		if not entry.stale and CrossbarOwns(button, entry) then return entry end
+ 		entry.stale = true
+ 	end)
+@@ -54,16 +61,14 @@
+ 	if (name ~= 'ConsolePortGroupCrossbar_PAD4' and name ~= 'CPB_PAD4') or type(read) ~= 'function' then
+ 		return SetCrossbarPresentation()
+ 	end
+-	local kind, id, texture = read()
+-	if not texture then return SetCrossbarPresentation() end
+-	return SetCrossbarPresentation('PAD4', widget, '', '', kind, id, read, texture)
++	return SetCrossbarPresentation('PAD4', widget, '', '', nil, nil, read)
+ end
+ 
+ -- Call after binding/visibility transitions and to refresh item cooldowns.
+ function Manager:RefreshCrossbarPresentation()
+ 	local entry = CrossbarSelection
+ 	if not entry then return end
+-	if entry.stale or not CrossbarOwns(entry.widget, entry) then
++	if not entry.read and (entry.stale or not CrossbarOwns(entry.widget, entry)) then
+ 		self:SetCrossbarPresentation()
+ 	else
+ 		entry.widget:RefreshCrossbarPresentation()
+--- a/ConsolePort_SmartExtraButton/ConsolePort_SmartExtraButton.lua
++++ b/ConsolePort_SmartExtraButton/ConsolePort_SmartExtraButton.lua
+@@ -1868,7 +1868,7 @@
+ 	return true
+ end
+ 
+--- The state driver can show the button after UPDATE_EXTRA_ACTIONBAR.
++-- The state driver or bar can finish a native action or mount transition later.
+ -- Wait for the secure handler to finish changing the effective PAD4 route.
+ function lootRefresh.queueSmartCrossbarRefresh()
+ 	local manager = rawget(_G, 'ConsolePortBarManager')
+@@ -3016,6 +3016,7 @@
+ 	RegisterEventSafe(events, 'ITEM_DATA_LOAD_RESULT')
+ 	RegisterEventSafe(events, 'UPDATE_BINDINGS')
+ 	RegisterEventSafe(events, 'UPDATE_EXTRA_ACTIONBAR')
++	RegisterEventSafe(events, 'PLAYER_MOUNT_DISPLAY_CHANGED')
+ 	-- Soft-target events for the merged crosshair. Reused on OUR event frame;
+ 	-- no second (unnamed) event frame is created for the crosshair.
+ 	RegisterEventSafe(events, 'PLAYER_SOFT_ENEMY_CHANGED')
+@@ -3034,6 +3035,10 @@
+ 		QUEST_DATA_LOAD_RESULT = true, UNIT_QUEST_LOG_CHANGED = true,
+ 	}
+ 	local function handleEvent(_, event, arg1, arg2)
++		if event == 'PLAYER_MOUNT_DISPLAY_CHANGED' then
++			lootRefresh.queueSmartCrossbarRefresh()
++			return
++		end
+ 		if event == 'ITEM_DATA_LOAD_RESULT' then
+ 			local itemID = isPositiveInt(arg1)
+ 			if itemID then lootRefresh.requested[itemID] = nil end
